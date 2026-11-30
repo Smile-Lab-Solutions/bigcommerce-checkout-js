@@ -836,7 +836,9 @@ const Checkout = ({
                             <div className="layout-main">
                                 <div style={{ padding: '1.5rem 0px' }}>
                                     <a className="modal-header-link cart-modal-link" href={cartUrl} style={{ display: 'flex', alignItems: 'center' }}>
-                                        <div className='arrowLeft'></div>
+                                        <div className='arrowLeft'>
+                                            
+                                        </div>
                                         Edit Cart
                                     </a>
                                 </div>
