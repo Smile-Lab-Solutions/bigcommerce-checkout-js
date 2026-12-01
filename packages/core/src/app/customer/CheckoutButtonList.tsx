@@ -29,7 +29,6 @@ export interface CheckoutButtonListProps {
     checkEmbeddedSupport?(methodIds: string[]): void;
     deinitialize(options: CustomerRequestOptions): void;
     initialize(options: CustomerInitializeOptions): void;
-    onClick?(methodId: string): void;
     onError?(error: Error): void;
 }
 
@@ -47,7 +46,7 @@ const CheckoutButtonList: FunctionComponent<
     //isInitializing = false,
     methodIds = [],
     checkEmbeddedSupport,
-    onError,
+    onError = noop,
 }) => {
     //const { language } = useLocale();
     const {
@@ -78,6 +77,12 @@ const CheckoutButtonList: FunctionComponent<
             return null;
         }
     }
+
+    // const autoVaultingMethodNames = getAutoVaultingMethodNames(
+    //     language,
+    //     supportedMethodIds,
+    //     paymentMethods,
+    // );
 
     // const renderButtons = () => {
     //     return supportedMethodIds.map((methodId) => {
@@ -124,6 +129,13 @@ const CheckoutButtonList: FunctionComponent<
             <div className="checkoutRemote">
                 {renderButtons()}
             </div> */}
+
+            {/* {autoVaultingMethodNames.length > 0 && (
+                <AutoVaultingDisclaimer
+                    translationData={{ methodNames: autoVaultingMethodNames }}
+                    translationId="remote.auto_vaulting_disclaimer_text"
+                />
+            )} */}
         </>
     );
 };
