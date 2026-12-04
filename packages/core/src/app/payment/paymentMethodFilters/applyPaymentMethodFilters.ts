@@ -4,14 +4,17 @@ import {
     type PaymentMethodFilter,
     type PaymentMethodFilterContext,
 } from '@bigcommerce/checkout/payment-integration-api';
-import { stripeMethodsFiltering } from '@bigcommerce/checkout/stripe-utils';
+import {
+    stripeMethodsFiltering,
+    stripeOCSSplitWalletFilter,
+} from '@bigcommerce/checkout/stripe-utils';
 
 import { boltAndBraintreeFilter } from './boltAndBraintreeFilter';
 import { checkPaymentMethodFilter } from './checkPaymentMethodFilter';
+import { inStoreFilter } from './inStoreFilter';
 import { mobileOnlyMethodFilter } from './mobileOnlyMethodFilter';
 import { multiShippingFilter } from './multiShippingFilter';
 import { selectedHostedPaymentFilter } from './selectedHostedPaymentFilter';
-import { inStoreFilter } from './inStoreFilter';
 
 // Order matters. selectedHostedPaymentFilter must run last because it can
 // collapse the list to a single method when a hosted payment is already in flight.
@@ -19,6 +22,7 @@ const FILTERS: PaymentMethodFilter[] = [
     checkPaymentMethodFilter,
     mobileOnlyMethodFilter,
     stripeMethodsFiltering,
+    stripeOCSSplitWalletFilter,
     boltAndBraintreeFilter,
     multiShippingFilter,
     inStoreFilter,
