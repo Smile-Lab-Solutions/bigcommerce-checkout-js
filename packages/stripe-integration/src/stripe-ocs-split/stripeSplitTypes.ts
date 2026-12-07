@@ -8,7 +8,7 @@ import {
     type PaymentRequestOptions,
 } from '@bigcommerce/checkout-sdk';
 
-import { type SplitGroup } from '@bigcommerce/checkout/stripe-utils';
+import { type SplitGroup, type SplitRow } from '@bigcommerce/checkout/stripe-utils';
 
 /*
  * Minimal local types. The SDK's own Stripe and payment-integration-api types are not part of the
@@ -31,31 +31,39 @@ export interface StripeSplitResult {
     error?: StripeSplitError;
 }
 
-export interface StripeSplitChangeEvent {
+export interface StripeSplitEvent {
     collapsed?: boolean;
     complete?: boolean;
+    empty?: boolean;
+    brand?: string;
+    error?: { message?: string };
     value?: { type?: string };
+    availablePaymentMethods?: { applePay?: boolean; googlePay?: boolean } | undefined;
+    resolve?(options?: object): void;
+    paymentFailed?(options?: { reason?: string }): void;
 }
 
 export interface SplitStripeElement {
     mount(domElement: string | HTMLElement): void;
     unmount(): void;
     destroy(): void;
-    collapse?(): void;
-    on(event: 'change', handler: (event?: StripeSplitChangeEvent) => void): void;
-    on(event: 'ready' | 'loaderstart' | 'loaderror', handler: () => void): void;
+    on(event: string, handler: (event: StripeSplitEvent) => void): void;
     update?(options: Record<string, unknown>): void;
 }
 
 export interface SplitStripeElements {
-    create(type: 'payment' | 'paymentMethodMessaging', options?: object): SplitStripeElement;
+    create(
+        type: 'payment' | 'expressCheckout' | 'cardNumber' | 'cardExpiry' | 'cardCvc',
+        options?: object,
+    ): SplitStripeElement;
     update(options: Record<string, unknown>): void;
     submit(): Promise<{ error?: StripeSplitError }>;
 }
 
 export interface SplitStripeClient {
-    elements(options: object): SplitStripeElements;
+    elements(options?: object): SplitStripeElements;
     confirmPayment(options: object): Promise<StripeSplitResult>;
+    confirmCardPayment(clientSecret: string, data?: object): Promise<StripeSplitResult>;
     retrievePaymentIntent(clientSecret: string): Promise<StripeSplitResult>;
 }
 
@@ -82,6 +90,7 @@ export interface SplitState {
     getBillingAddress(): BillingAddress | undefined;
     getShippingAddress(): Address | undefined;
     getCartLocale?(): string | undefined;
+    getStoreConfig?(): { links?: { orderConfirmationLink?: string } } | undefined;
 }
 
 export interface SplitPaymentPayload {
@@ -110,22 +119,32 @@ export interface SplitPaymentIntegrationService {
 }
 
 export interface StripeOCSSplitInitializeOptions {
-    /** Container for the "Pay in full" Payment Element (card, Apple Pay, Google Pay). */
-    payInFullContainerId: string;
-    /** Container for the "Spread the cost" Payment Element (Klarna, Clearpay). */
-    spreadContainerId: string;
-    /** Optional container for Stripe's own instalment message under the "Spread the cost" heading. */
-    spreadMessagingContainerId?: string;
+    /** Element containers for the rows that mount a Stripe element when picked. */
+    rowContainerIds: Record<SplitRow, string>;
+    /** Containers for the three separate card fields in the Card row. */
+    cardContainerIds: { number: string; expiry: string; cvc: string; error: string };
+    /** Off-screen container used once, to ask Stripe which wallets this device supports. */
+    walletProbeContainerId: string;
     appearance?: object;
     fonts?: object[];
     onError?(error?: Error): void;
-    /** Called once the "Pay in full" element is ready (shows the place order button). */
+    /** Called once the card fields are ready (shows the place order button). */
     render(): void;
     /** Called with the group the shopper is using, so the BigCommerce method is selected. */
     onGroupSelect?(group: SplitGroup): void;
-    /** Called when a group has no available payment methods (for example an amount outside BNPL limits). */
-    onGroupUnavailable?(group: SplitGroup): void;
-    /** Gives the component a way to collapse both elements when another BigCommerce method is picked. */
+    /** Called when Stripe has loaded and the rows can be mounted. Gives the component its handles. */
+    onReady?(): void;
+    /** Hands the component the function that mounts the element for a picked row. */
+    handleRowSelect?(select: (row: SplitRow) => void): void;
+    /** Tells the component which wallets this device supports. */
+    onWalletAvailability?(available: { apple_pay: boolean; google_pay: boolean }): void;
+    /** Called when a row cannot be offered (for example an amount outside the provider's limits). */
+    onRowUnavailable?(row: SplitRow): void;
+    /** Hides or shows BigCommerce's place order button (wallet rows use the wallet button instead). */
+    setSubmitHidden?(hidden: boolean): void;
+    /** Runs BigCommerce's normal place order flow (terms check, order, payment). */
+    requestSubmit?(): void;
+    /** Gives the component a way to unmount every element when another BigCommerce method is picked. */
     handleCollapse?(collapse: () => void): void;
     /** Gives the component a way to push a new total to Stripe (coupon, priority production). */
     handleAmountUpdate?(update: (amount: number) => void): void;

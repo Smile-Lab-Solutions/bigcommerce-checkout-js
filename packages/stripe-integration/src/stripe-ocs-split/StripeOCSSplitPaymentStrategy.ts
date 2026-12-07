@@ -7,9 +7,11 @@ import {
 } from '@bigcommerce/checkout-sdk';
 
 import {
-    getExcludedPaymentMethodTypes,
-    SPLIT_PAYMENT_METHOD_TYPES,
-    SplitGroup,
+    BLOCKED_CARD_BRANDS,
+    getExcludedPaymentMethodTypesForRow,
+    getRowGroup,
+    isWalletRow,
+    SplitRow,
     STRIPE_OCS_GATEWAY,
     STRIPE_OCS_METHOD_ID,
     toMinorUnits,
@@ -31,15 +33,25 @@ import {
     type SplitStripeWindow,
     type StripeConstructor,
     type StripeOCSSplitInitializeOptions,
-    type StripeSplitChangeEvent,
+    type StripeSplitEvent,
     type StripeSplitResult,
     type WithStripeOCSSplitInitializeOptions,
 } from './stripeSplitTypes';
 
 const STRIPE_JS_CLOVER_URL = 'https://js.stripe.com/clover/stripe.js';
 const PI_SUCCEEDED = 'succeeded';
-const WALLET_TYPES = ['apple_pay', 'google_pay'];
-const GROUPS: SplitGroup[] = [SplitGroup.PayInFull, SplitGroup.SpreadTheCost];
+const CARD_ERROR_BRAND = 'We do not accept this type of card. Please use Visa or Mastercard.';
+const CARD_ERROR_INCOMPLETE = 'Please enter your full card details.';
+const WALLET_SUBMIT_GUARD_MS = 4000;
+const CARD_STYLE = {
+    base: {
+        fontSize: '16px',
+        color: '#14181E',
+        fontFamily: 'inherit',
+        '::placeholder': { color: '#6B7280' },
+    },
+    invalid: { color: '#B42318' },
+};
 
 export function loadStripeJs(win: SplitStripeWindow = window): Promise<StripeConstructor> {
     if (win.Stripe) {
@@ -134,25 +146,34 @@ export function sanitiseAppearance<T>(appearance: T): T {
 }
 
 /**
- * Payment strategy for BigCommerce's `stripeocs` gateway that renders TWO Stripe Payment Elements.
+ * Payment strategy for BigCommerce's `stripeocs` gateway for the UK split checkout.
  *
  * Server side nothing changes: BigCommerce still creates and owns the PaymentIntent, and the order
  * flow (submitOrder, submitPayment, `additional_action_required`, Stripe confirmation, a second
- * submitPayment) is the one the SDK's own Stripe OCS strategy uses. The difference is client side:
- * each section is its own Elements group in deferred-intent mode (`mode: 'payment'`) with an
- * `excludedPaymentMethodTypes` list (dynamic payment methods, to match BigCommerce's
- * automatic-payment-methods Intent), and the group the shopper used is confirmed against
- * BigCommerce's PaymentIntent client secret (Stripe's "collect payment details before creating an
- * Intent" flow).
+ * submitPayment) is the one the SDK's own Stripe OCS strategy uses. The difference is client side.
+ * Instead of one Stripe Payment Element, the page has instasmile-styled rows and this strategy
+ * mounts only what the picked row needs:
+ *  - Card: Stripe's separate card number, expiry and security code elements (no cycling brand icon).
+ *  - Apple Pay and Google Pay: an Express Checkout Element for that one wallet, shown only when
+ *    the device supports it. Its button runs BigCommerce's normal place order flow.
+ *  - Klarna and Clearpay: a Payment Element limited to that one method (deferred-intent mode).
  */
 export class StripeOCSSplitPaymentStrategy {
     private stripeClient?: SplitStripeClient;
-    private groups: Partial<Record<SplitGroup, SplitStripeElements>> = {};
-    private elements: Partial<Record<SplitGroup, SplitStripeElement>> = {};
-    private messaging?: SplitStripeElement;
-    private activeGroup: SplitGroup = SplitGroup.PayInFull;
-    private selectedType: Partial<Record<SplitGroup, string>> = {};
+    private split?: StripeOCSSplitInitializeOptions;
+    private cardNumber?: SplitStripeElement;
+    private cardExpiry?: SplitStripeElement;
+    private cardCvc?: SplitStripeElement;
+    private cardState = { number: false, expiry: false, cvc: false, brandBlocked: false };
+    private rowGroups: Partial<Record<SplitRow, SplitStripeElements>> = {};
+    private rowElements: Partial<Record<SplitRow, SplitStripeElement>> = {};
+    private activeRow: SplitRow = SplitRow.Card;
+    private mountedRow?: SplitRow;
+    private pendingWallet?: StripeSplitEvent;
+    private walletRunning = false;
     private amount = 0;
+    private currencyCode = 'GBP';
+    private captureMethod: 'automatic' | 'manual' = 'automatic';
 
     constructor(
         private paymentIntegrationService: SplitPaymentIntegrationService,
@@ -164,7 +185,7 @@ export class StripeOCSSplitPaymentStrategy {
     ): Promise<void> {
         const { stripeocssplit: split, methodId, gatewayId } = options;
 
-        if (!split?.payInFullContainerId || !split.spreadContainerId) {
+        if (!split) {
             throw createNotInitializedError();
         }
 
@@ -173,7 +194,7 @@ export class StripeOCSSplitPaymentStrategy {
         }
 
         try {
-            await this.mountElements(split, gatewayId, methodId);
+            await this.prepare(split, gatewayId, methodId);
         } catch (error) {
             if (error instanceof Error) {
                 split.onError?.(error);
@@ -182,14 +203,79 @@ export class StripeOCSSplitPaymentStrategy {
     }
 
     async execute(orderRequest: OrderRequestBody, options?: PaymentRequestOptions): Promise<void> {
+        try {
+            await this.run(orderRequest, options);
+        } catch (error) {
+            this.failPendingWallet();
+
+            throw error;
+        }
+    }
+
+    finalize(): Promise<void> {
+        return Promise.reject(createOrderFinalizationNotRequiredError());
+    }
+
+    deinitialize(): Promise<void> {
+        this.unmountActive();
+        this.pendingWallet = undefined;
+        this.rowGroups = {};
+        this.rowElements = {};
+        this.activeRow = SplitRow.Card;
+        this.split = undefined;
+
+        return Promise.resolve();
+    }
+
+    /** The Stripe payment method type in use (card, apple_pay, klarna and so on). */
+    getSelectedSubMethodId(): string | undefined {
+        return this.activeRow;
+    }
+
+    /** Mounts the Stripe element for the picked row and unmounts the previous one. */
+    selectRow(row: SplitRow): void {
+        const { split } = this;
+
+        if (!split || !this.stripeClient) {
+            return;
+        }
+
+        if (this.mountedRow === row) {
+            return;
+        }
+
+        this.unmountActive();
+        this.activeRow = row;
+        this.mountedRow = row;
+        split.setSubmitHidden?.(isWalletRow(row));
+
+        try {
+            this.mountRow(row, split);
+        } catch (error) {
+            this.mountedRow = undefined;
+            split.onRowUnavailable?.(row);
+
+            if (error instanceof Error) {
+                split.onError?.(error);
+            }
+
+            return;
+        }
+
+        split.onGroupSelect?.(getRowGroup(row));
+    }
+
+    private async run(
+        orderRequest: OrderRequestBody,
+        options?: PaymentRequestOptions,
+    ): Promise<void> {
         const { payment, ...order } = orderRequest;
         const { useStoreCredit } = orderRequest;
         const methodId = payment?.methodId || STRIPE_OCS_METHOD_ID;
         const gatewayId = payment?.gatewayId || STRIPE_OCS_GATEWAY;
-        const group = this.activeGroup;
-        const elements = this.groups[group];
+        const row = this.activeRow;
 
-        if (!this.stripeClient || !elements) {
+        if (!this.stripeClient || !this.split) {
             throw createNotInitializedError();
         }
 
@@ -204,13 +290,26 @@ export class StripeOCSSplitPaymentStrategy {
         // INFO: keep Stripe's amount in step with the BigCommerce total before validating.
         this.updateAmount(this.getOutstandingAmount());
 
-        const { error: submitError } = await elements.submit();
+        // INFO: validate before the order is created, so a bad card never leaves an incomplete order behind.
+        if (row === SplitRow.Card) {
+            this.assertCardReady();
+        } else {
+            const elements = this.rowGroups[row];
 
-        if (submitError) {
-            throw createSplitPaymentError(
-                submitError.message || 'Please check your payment details.',
-            );
+            if (!elements) {
+                throw createNotInitializedError();
+            }
+
+            const { error: submitError } = await elements.submit();
+
+            if (submitError) {
+                throw createSplitPaymentError(
+                    submitError.message || 'Please check your payment details.',
+                );
+            }
         }
+
+        this.walletRunning = isWalletRow(row);
 
         // INFO: same as the SDK strategy: this asks BigCommerce to bring its PaymentIntent up to
         // date (amount, payment method type) before the order is submitted.
@@ -226,39 +325,26 @@ export class StripeOCSSplitPaymentStrategy {
 
         try {
             await this.paymentIntegrationService.submitPayment(
-                this.getPaymentPayload(methodId, clientToken || '', group),
+                this.getPaymentPayload(methodId, clientToken || '', row),
             );
         } catch (error) {
-            await this.processAdditionalAction(error, methodId, gatewayId, group);
+            await this.processAdditionalAction(error, methodId, gatewayId, row);
         }
     }
 
-    finalize(): Promise<void> {
-        return Promise.reject(createOrderFinalizationNotRequiredError());
+    private assertCardReady(): void {
+        if (this.cardState.brandBlocked) {
+            throw createSplitPaymentError(CARD_ERROR_BRAND);
+        }
+
+        if (!this.cardState.number || !this.cardState.expiry || !this.cardState.cvc) {
+            this.showCardError(CARD_ERROR_INCOMPLETE);
+
+            throw createSplitPaymentError(CARD_ERROR_INCOMPLETE);
+        }
     }
 
-    deinitialize(): Promise<void> {
-        Object.values(this.elements).forEach((element) => {
-            element.unmount();
-            element.destroy();
-        });
-        this.messaging?.unmount();
-        this.messaging?.destroy();
-        this.elements = {};
-        this.groups = {};
-        this.messaging = undefined;
-        this.selectedType = {};
-        this.activeGroup = SplitGroup.PayInFull;
-
-        return Promise.resolve();
-    }
-
-    /** The Stripe payment method type in use (card, apple_pay, klarna and so on). */
-    getSelectedSubMethodId(): string | undefined {
-        return this.selectedType[this.activeGroup];
-    }
-
-    private async mountElements(
+    private async prepare(
         split: StripeOCSSplitInitializeOptions,
         gatewayId: string,
         methodId: string,
@@ -282,144 +368,311 @@ export class StripeOCSSplitPaymentStrategy {
             throw createSplitPaymentError('Stripe is not configured for this store.');
         }
 
-        const stripeClient = await this.getStripeClient(
+        this.stripeClient = await this.getStripeClient(
             stripePublishableKey,
             stripeConnectedAccount,
         );
-
-        this.stripeClient = stripeClient;
-
-        const state = this.paymentIntegrationService.getState();
-        const cart = state.getCart();
-        const currencyCode = cart?.currency.code || 'GBP';
-        const billingAddress = state.getBillingAddress();
-        // INFO: details we already hold are sent at confirmation (getBillingDetails), so Stripe must not ask again.
-        // Clearpay fails with "Please provide your full name" if the name field is shown and left empty.
-        const postalCode = billingAddress?.postalCode;
-        const fullName =
-            `${billingAddress?.firstName || ''} ${billingAddress?.lastName || ''}`.trim();
-
+        this.split = split;
+        this.captureMethod = captureMethod === 'manual' ? 'manual' : 'automatic';
+        this.currencyCode = (
+            this.paymentIntegrationService.getState().getCart()?.currency.code || 'GBP'
+        ).toLowerCase();
         this.amount = this.getOutstandingAmount();
 
-        GROUPS.forEach((group) => {
-            const containerId =
-                group === SplitGroup.PayInFull
-                    ? split.payInFullContainerId
-                    : split.spreadContainerId;
-
-            if (!this.win.document.getElementById(containerId)) {
-                return;
-            }
-
-            const elements = stripeClient.elements({
-                mode: 'payment',
-                amount: this.amount,
-                currency: currencyCode.toLowerCase(),
-                excludedPaymentMethodTypes: getExcludedPaymentMethodTypes(group),
-                captureMethod: captureMethod === 'manual' ? 'manual' : 'automatic',
-                appearance: sanitiseAppearance(split.appearance),
-                fonts: split.fonts,
-            });
-            const element = elements.create('payment', {
-                layout: {
-                    type: 'accordion',
-                    defaultCollapsed: group !== SplitGroup.PayInFull,
-                    radios: 'always',
-                    spacedAccordionItems: false,
-                    visibleAccordionItemsCount: 0,
-                },
-                fields: {
-                    billingDetails: {
-                        name: fullName ? 'never' : 'auto',
-                        email: 'never',
-                        address: {
-                            country: 'never',
-                            city: 'never',
-                            postalCode: postalCode ? 'never' : 'auto',
-                        },
-                    },
-                },
-                wallets:
-                    group === SplitGroup.PayInFull
-                        ? { applePay: 'auto', googlePay: 'auto', link: 'never' }
-                        : { applePay: 'never', googlePay: 'never', link: 'never' },
-                defaultValues: {
-                    billingDetails: { name: fullName, email: billingAddress?.email || '' },
-                },
-                terms: { card: 'never' },
-            });
-
-            this.groups[group] = elements;
-            this.elements[group] = element;
-
-            element.on('loaderstart', () => split.togglePreloader?.(false));
-            element.on('loaderror', () => {
-                if (group !== SplitGroup.PayInFull) {
-                    split.onGroupUnavailable?.(group);
-                }
-            });
-
-            if (group === SplitGroup.PayInFull) {
-                element.on('ready', () => split.render());
-            }
-
-            element.on('change', (event?: StripeSplitChangeEvent) =>
-                this.handleChange(group, split, event),
-            );
-
-            element.mount(`#${containerId}`);
-        });
-
-        if (split.spreadMessagingContainerId) {
-            this.mountMessaging(split.spreadMessagingContainerId, currencyCode);
-        }
-
-        split.handleCollapse?.(() => this.collapseOthers());
+        split.handleRowSelect?.((row: SplitRow) => this.selectRow(row));
+        split.handleCollapse?.(() => this.collapse());
         split.handleAmountUpdate?.((amount: number) => this.updateAmount(amount));
+
+        this.probeWallets(split);
+        split.togglePreloader?.(false);
+        split.onReady?.();
     }
 
-    private handleChange(
-        group: SplitGroup,
-        split: StripeOCSSplitInitializeOptions,
-        event?: StripeSplitChangeEvent,
-    ): void {
-        const type = event?.value?.type;
+    /** Asks Stripe which wallets this device supports, then discards the probe. */
+    private probeWallets(split: StripeOCSSplitInitializeOptions): void {
+        const { stripeClient } = this;
 
-        if (!event || event.collapsed || !type) {
-            return;
-        }
+        if (!stripeClient || !this.win.document.getElementById(split.walletProbeContainerId)) {
+            split.onWalletAvailability?.({ apple_pay: false, google_pay: false });
 
-        this.selectedType[group] = type;
-
-        if (this.activeGroup !== group) {
-            this.activeGroup = group;
-            this.collapseOthers(group);
-        }
-
-        split.onGroupSelect?.(group);
-    }
-
-    private mountMessaging(containerId: string, currencyCode: string): void {
-        const elements = this.groups[SplitGroup.SpreadTheCost];
-
-        if (!elements || !this.win.document.getElementById(containerId)) {
             return;
         }
 
         try {
-            const messaging = elements.create('paymentMethodMessaging', {
-                amount: this.amount,
-                currency: currencyCode,
-                countryCode: 'GB',
-                paymentMethodTypes: SPLIT_PAYMENT_METHOD_TYPES[SplitGroup.SpreadTheCost],
+            const elements = stripeClient.elements(this.getDeferredOptions(split));
+            const probe = elements.create('expressCheckout', {
+                paymentMethods: this.getWalletMethods(undefined, true),
+                buttonHeight: 40,
             });
+            let answered = false;
+            const answer = (apple: boolean, google: boolean) => {
+                if (answered) {
+                    return;
+                }
 
-            messaging.mount(`#${containerId}`);
-            this.messaging = messaging;
+                answered = true;
+                split.onWalletAvailability?.({ apple_pay: apple, google_pay: google });
+                probe.unmount();
+                probe.destroy();
+            };
+
+            probe.on('ready', (event) => {
+                const available = event.availablePaymentMethods;
+
+                answer(!!available?.applePay, !!available?.googlePay);
+            });
+            probe.on('loaderror', () => answer(false, false));
+            probe.mount(`#${split.walletProbeContainerId}`);
+            // INFO: if Stripe never answers, the wallet rows simply stay hidden.
+            this.win.setTimeout(() => answer(false, false), 8000);
         } catch {
-            // INFO: the instalment message is a nice-to-have. The provider rows still show without it.
-            this.messaging = undefined;
+            split.onWalletAvailability?.({ apple_pay: false, google_pay: false });
         }
+    }
+
+    private getWalletMethods(row: SplitRow | undefined, probe = false) {
+        const apple = probe || row === SplitRow.ApplePay ? 'auto' : 'never';
+        const google = probe || row === SplitRow.GooglePay ? 'auto' : 'never';
+
+        return {
+            applePay: apple,
+            googlePay: google,
+            link: 'never',
+            amazonPay: 'never',
+            paypal: 'never',
+            klarna: 'never',
+        };
+    }
+
+    private getDeferredOptions(split: StripeOCSSplitInitializeOptions): Record<string, unknown> {
+        return {
+            mode: 'payment',
+            amount: this.amount,
+            currency: this.currencyCode,
+            captureMethod: this.captureMethod,
+            appearance: sanitiseAppearance(split.appearance),
+            fonts: split.fonts,
+        };
+    }
+
+    private mountRow(row: SplitRow, split: StripeOCSSplitInitializeOptions): void {
+        const { stripeClient } = this;
+
+        if (!stripeClient) {
+            throw createNotInitializedError();
+        }
+
+        if (row === SplitRow.Card) {
+            this.mountCard(stripeClient, split);
+
+            return;
+        }
+
+        const containerId = split.rowContainerIds[row];
+
+        if (!this.win.document.getElementById(containerId)) {
+            throw createSplitPaymentError('The payment option could not be shown.');
+        }
+
+        if (isWalletRow(row)) {
+            this.mountWallet(stripeClient, split, row, containerId);
+
+            return;
+        }
+
+        this.mountPaymentElement(stripeClient, split, row, containerId);
+    }
+
+    private mountCard(
+        stripeClient: SplitStripeClient,
+        split: StripeOCSSplitInitializeOptions,
+    ): void {
+        const { cardContainerIds: ids } = split;
+        const document = this.win.document;
+
+        if (!document.getElementById(ids.number)) {
+            throw createSplitPaymentError('The card fields could not be shown.');
+        }
+
+        const elements = stripeClient.elements({ fonts: split.fonts });
+
+        this.cardState = { number: false, expiry: false, cvc: false, brandBlocked: false };
+        this.showCardError('');
+
+        this.cardNumber = elements.create('cardNumber', {
+            showIcon: false,
+            disableLink: true,
+            placeholder: '1234 1234 1234 1234',
+            style: CARD_STYLE,
+        });
+        this.cardExpiry = elements.create('cardExpiry', {
+            placeholder: 'MM / YY',
+            style: CARD_STYLE,
+        });
+        this.cardCvc = elements.create('cardCvc', { placeholder: '3 digits', style: CARD_STYLE });
+
+        const track = (
+            element: SplitStripeElement,
+            key: 'number' | 'expiry' | 'cvc',
+            containerId: string,
+        ) => {
+            element.on('change', (event) => {
+                this.cardState[key] = !!event.complete && !event.error;
+
+                if (key === 'number') {
+                    this.cardState.brandBlocked = BLOCKED_CARD_BRANDS.includes(event.brand || '');
+                }
+
+                const message = this.cardState.brandBlocked
+                    ? CARD_ERROR_BRAND
+                    : event.error?.message || '';
+
+                this.showCardError(message);
+                document.getElementById(containerId)?.classList.toggle('is-invalid', !!message);
+            });
+            element.on('focus', () =>
+                document.getElementById(containerId)?.classList.add('is-focus'),
+            );
+            element.on('blur', () =>
+                document.getElementById(containerId)?.classList.remove('is-focus'),
+            );
+        };
+
+        track(this.cardNumber, 'number', ids.number);
+        track(this.cardExpiry, 'expiry', ids.expiry);
+        track(this.cardCvc, 'cvc', ids.cvc);
+
+        this.cardNumber.on('ready', () => split.render());
+        this.cardNumber.mount(`#${ids.number}`);
+        this.cardExpiry.mount(`#${ids.expiry}`);
+        this.cardCvc.mount(`#${ids.cvc}`);
+    }
+
+    private mountWallet(
+        stripeClient: SplitStripeClient,
+        split: StripeOCSSplitInitializeOptions,
+        row: SplitRow,
+        containerId: string,
+    ): void {
+        const elements = stripeClient.elements(this.getDeferredOptions(split));
+        const element = elements.create('expressCheckout', {
+            paymentMethods: this.getWalletMethods(row),
+            buttonHeight: 48,
+            buttonType: { applePay: 'plain', googlePay: 'plain' },
+            layout: { maxColumns: 1, maxRows: 1, overflow: 'never' },
+        });
+
+        element.on('click', (event) => {
+            // INFO: the terms box lives in the checkout form. If it is not ticked, show BigCommerce's
+            // own validation message and keep the wallet sheet shut.
+            const terms = this.win.document.querySelector<HTMLInputElement>('input#terms');
+
+            if (terms && !terms.checked) {
+                split.requestSubmit?.();
+
+                return;
+            }
+
+            event.resolve?.({});
+        });
+        element.on('confirm', (event) => {
+            this.pendingWallet = event;
+            split.requestSubmit?.();
+            // INFO: if BigCommerce's form refuses to submit, close the wallet sheet instead of leaving it hanging.
+            this.win.setTimeout(() => {
+                if (this.pendingWallet === event && !this.walletRunning) {
+                    this.failPendingWallet();
+                }
+            }, WALLET_SUBMIT_GUARD_MS);
+        });
+        element.on('loaderror', () => split.onRowUnavailable?.(row));
+
+        this.rowGroups[row] = elements;
+        this.rowElements[row] = element;
+        element.mount(`#${containerId}`);
+    }
+
+    private mountPaymentElement(
+        stripeClient: SplitStripeClient,
+        split: StripeOCSSplitInitializeOptions,
+        row: SplitRow,
+        containerId: string,
+    ): void {
+        const state = this.paymentIntegrationService.getState();
+        const billingAddress = state.getBillingAddress();
+        // INFO: details we already hold are sent at confirmation (getBillingDetails), so Stripe must not ask again.
+        // Clearpay fails with "Please provide your full name" if the name field is shown and left empty.
+        const fullName =
+            `${billingAddress?.firstName || ''} ${billingAddress?.lastName || ''}`.trim();
+        const elements = stripeClient.elements({
+            ...this.getDeferredOptions(split),
+            excludedPaymentMethodTypes: getExcludedPaymentMethodTypesForRow(row),
+        });
+        const element = elements.create('payment', {
+            layout: { type: 'accordion', defaultCollapsed: false, radios: false },
+            fields: {
+                billingDetails: {
+                    name: fullName ? 'never' : 'auto',
+                    email: 'never',
+                    address: {
+                        country: 'never',
+                        city: 'never',
+                        postalCode: billingAddress?.postalCode ? 'never' : 'auto',
+                    },
+                },
+            },
+            wallets: { applePay: 'never', googlePay: 'never', link: 'never' },
+            defaultValues: {
+                billingDetails: { name: fullName, email: billingAddress?.email || '' },
+            },
+            terms: { card: 'never' },
+        });
+
+        element.on('loaderror', () => split.onRowUnavailable?.(row));
+        element.on('ready', () => split.render());
+
+        this.rowGroups[row] = elements;
+        this.rowElements[row] = element;
+        element.mount(`#${containerId}`);
+    }
+
+    private failPendingWallet(): void {
+        const event = this.pendingWallet;
+
+        this.pendingWallet = undefined;
+        this.walletRunning = false;
+        event?.paymentFailed?.({ reason: 'fail' });
+    }
+
+    private showCardError(message: string): void {
+        const id = this.split?.cardContainerIds.error;
+        const node = id ? this.win.document.getElementById(id) : null;
+
+        if (node) {
+            node.textContent = message;
+            node.hidden = !message;
+        }
+    }
+
+    private unmountActive(): void {
+        [this.cardNumber, this.cardExpiry, this.cardCvc].forEach((element) => {
+            element?.unmount();
+            element?.destroy();
+        });
+        this.cardNumber = undefined;
+        this.cardExpiry = undefined;
+        this.cardCvc = undefined;
+        Object.values(this.rowElements).forEach((element) => {
+            element.unmount();
+            element.destroy();
+        });
+        this.rowElements = {};
+        this.rowGroups = {};
+        this.mountedRow = undefined;
+    }
+
+    private collapse(): void {
+        this.unmountActive();
     }
 
     private async getStripeClient(
@@ -447,22 +700,13 @@ export class StripeOCSSplitPaymentStrategy {
         return client;
     }
 
-    private collapseOthers(keep?: SplitGroup): void {
-        GROUPS.forEach((group) => {
-            if (group !== keep) {
-                this.elements[group]?.collapse?.();
-            }
-        });
-    }
-
     private updateAmount(amount: number): void {
         if (!amount || amount === this.amount) {
             return;
         }
 
         this.amount = amount;
-        Object.values(this.groups).forEach((elements) => elements.update({ amount }));
-        this.messaging?.update?.({ amount });
+        Object.values(this.rowGroups).forEach((elements) => elements.update({ amount }));
     }
 
     private getOutstandingAmount(): number {
@@ -474,20 +718,14 @@ export class StripeOCSSplitPaymentStrategy {
     }
 
     /** BigCommerce expects the Stripe payment method type. Wallet payments are card payments. */
-    private getBigCommerceMethodType(group: SplitGroup): string | undefined {
-        const type = this.selectedType[group];
-
-        if (!type) {
-            return group === SplitGroup.PayInFull ? 'card' : undefined;
-        }
-
-        return WALLET_TYPES.includes(type) ? 'card' : type;
+    private getBigCommerceMethodType(row: SplitRow): string {
+        return row === SplitRow.Card || isWalletRow(row) ? 'card' : row;
     }
 
     private getPaymentPayload(
         methodId: string,
         token: string,
-        group: SplitGroup,
+        row: SplitRow,
         clientSideError = false,
     ): SplitPaymentPayload {
         const cartId = this.paymentIntegrationService.getState().getCart()?.id || '';
@@ -498,7 +736,7 @@ export class StripeOCSSplitPaymentStrategy {
                 formattedPayload: {
                     cart_id: cartId,
                     confirm: false,
-                    method: this.getBigCommerceMethodType(group),
+                    method: this.getBigCommerceMethodType(row),
                     vault_payment_instrument: false,
                     credit_card_token: { token },
                     ...(clientSideError ? { client_side_error: true } : {}),
@@ -507,19 +745,54 @@ export class StripeOCSSplitPaymentStrategy {
         };
     }
 
+    private async confirmWithStripe(
+        row: SplitRow,
+        clientSecret: string,
+        redirectUrl?: string,
+    ): Promise<StripeSplitResult> {
+        const { stripeClient } = this;
+
+        if (!stripeClient) {
+            throw createNotInitializedError();
+        }
+
+        if (row === SplitRow.Card) {
+            return stripeClient.confirmCardPayment(clientSecret, {
+                payment_method: {
+                    card: this.cardNumber,
+                    billing_details: this.getBillingDetails(),
+                },
+            });
+        }
+
+        const elements = this.rowGroups[row];
+
+        if (!elements) {
+            throw createNotInitializedError();
+        }
+
+        return stripeClient.confirmPayment({
+            elements,
+            clientSecret,
+            redirect: 'if_required',
+            confirmParams: {
+                payment_method_data: { billing_details: this.getBillingDetails() },
+                ...(redirectUrl ? { return_url: redirectUrl } : {}),
+            },
+        });
+    }
+
     private async processAdditionalAction(
         error: unknown,
         methodId: string,
         gatewayId: string,
-        group: SplitGroup,
+        row: SplitRow,
     ): Promise<void> {
         if (!isAdditionalActionError(error)) {
             throw error;
         }
 
-        const elements = this.groups[group];
-
-        if (!this.stripeClient || !elements) {
+        if (!this.stripeClient) {
             throw createNotInitializedError();
         }
 
@@ -534,17 +807,7 @@ export class StripeOCSSplitPaymentStrategy {
 
         const result: StripeSplitResult = (await this.isPaymentCompleted(clientSecret))
             ? await this.stripeClient.retrievePaymentIntent(clientSecret)
-            : await this.stripeClient.confirmPayment({
-                  elements,
-                  clientSecret,
-                  redirect: 'if_required',
-                  confirmParams: {
-                      payment_method_data: {
-                          billing_details: this.getBillingDetails(),
-                      },
-                      ...(redirectUrl ? { return_url: redirectUrl } : {}),
-                  },
-              });
+            : await this.confirmWithStripe(row, clientSecret, redirectUrl);
 
         const { paymentIntent, error: stripeError } = result;
         const confirmedSecret = paymentIntent?.client_secret || clientSecret;
@@ -553,7 +816,7 @@ export class StripeOCSSplitPaymentStrategy {
             if (sendSecondPaymentRequestOnStripeError) {
                 try {
                     await this.paymentIntegrationService.submitPayment(
-                        this.getPaymentPayload(methodId, confirmedSecret, group, true),
+                        this.getPaymentPayload(methodId, confirmedSecret, row, true),
                     );
                 } catch {
                     // INFO: ignored on purpose. The Stripe message below is what the shopper needs.
@@ -567,16 +830,18 @@ export class StripeOCSSplitPaymentStrategy {
             );
         }
 
-        const payload = this.getPaymentPayload(methodId, confirmedSecret, group);
+        const payload = this.getPaymentPayload(methodId, confirmedSecret, row);
 
         if (asyncPaymentValidation) {
             this.paymentIntegrationService.submitPayment(payload).catch(() => undefined);
+            this.pendingWallet = undefined;
 
             return;
         }
 
         try {
             await this.paymentIntegrationService.submitPayment(payload);
+            this.pendingWallet = undefined;
         } catch {
             throw createSplitPaymentError(
                 "We've received your order and are processing your payment. Once the payment is verified, your order will be completed. We will send you an email when it's completed.",

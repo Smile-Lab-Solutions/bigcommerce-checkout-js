@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/naming-convention */
 import { type PaymentMethod } from '@bigcommerce/checkout-sdk';
 
-import { SplitGroup } from '@bigcommerce/checkout/stripe-utils';
+import { SplitRow } from '@bigcommerce/checkout/stripe-utils';
 
 import { sanitiseAppearance, StripeOCSSplitPaymentStrategy } from './StripeOCSSplitPaymentStrategy';
 import {
@@ -9,10 +9,10 @@ import {
     type SplitState,
     type SplitStripeWindow,
     type StripeOCSSplitInitializeOptions,
-    type StripeSplitChangeEvent,
+    type StripeSplitEvent,
 } from './stripeSplitTypes';
 
-type Handler = (event?: StripeSplitChangeEvent) => void;
+type Handler = (event: StripeSplitEvent) => void;
 
 function createElementMock() {
     const handlers: Record<string, Handler> = {};
@@ -22,7 +22,6 @@ function createElementMock() {
         mount: jest.fn(),
         unmount: jest.fn(),
         destroy: jest.fn(),
-        collapse: jest.fn(),
         update: jest.fn(),
         on: jest.fn((event: string, handler: Handler) => {
             handlers[event] = handler;
@@ -33,10 +32,13 @@ function createElementMock() {
 describe('StripeOCSSplitPaymentStrategy', () => {
     const methodId = 'optimized_checkout';
     const gatewayId = 'stripeocs';
-    let elementGroups: Array<{
+    let groups: Array<{
         options: Record<string, unknown>;
-        element: ReturnType<typeof createElementMock>;
-        messaging: ReturnType<typeof createElementMock>;
+        created: Array<{
+            type: string;
+            options: Record<string, unknown>;
+            element: ReturnType<typeof createElementMock>;
+        }>;
         create: jest.Mock;
         update: jest.Mock;
         submit: jest.Mock;
@@ -44,12 +46,11 @@ describe('StripeOCSSplitPaymentStrategy', () => {
     let stripeClient: {
         elements: jest.Mock;
         confirmPayment: jest.Mock;
+        confirmCardPayment: jest.Mock;
         retrievePaymentIntent: jest.Mock;
     };
-    let stripeConstructor: jest.Mock;
     let service: jest.Mocked<SplitPaymentIntegrationService>;
     let state: SplitState;
-    let win: SplitStripeWindow;
     let split: StripeOCSSplitInitializeOptions;
     let strategy: StripeOCSSplitPaymentStrategy;
 
@@ -64,36 +65,65 @@ describe('StripeOCSSplitPaymentStrategy', () => {
         },
     } as unknown as PaymentMethod;
 
+    const additionalAction = {
+        body: {
+            errors: [{ code: 'additional_action_required' }],
+            additional_action_required: { data: { token: 'pi_test_secret_abc' } },
+        },
+    };
+
+    const lastCreated = (type: string) =>
+        groups
+            .flatMap((group) => group.created)
+            .filter((item) => item.type === type)
+            .pop();
+
     beforeEach(() => {
-        document.body.innerHTML =
-            '<div id="full"></div><div id="spread"></div><div id="msg"></div>';
-        elementGroups = [];
+        document.body.innerHTML = `
+            <div id="card-number"></div><div id="card-expiry"></div><div id="card-cvc"></div>
+            <p id="card-error" hidden></p>
+            <div id="apple"></div><div id="google"></div><div id="klarna"></div><div id="clearpay"></div>
+            <div id="probe"></div>`;
+        groups = [];
         stripeClient = {
-            elements: jest.fn((options: Record<string, unknown>) => {
-                const element = createElementMock();
-                const messaging = createElementMock();
+            elements: jest.fn((options: Record<string, unknown> = {}) => {
                 const group = {
                     options,
-                    element,
-                    messaging,
-                    create: jest.fn((type: string) => (type === 'payment' ? element : messaging)),
+                    created: [] as Array<{
+                        type: string;
+                        options: Record<string, unknown>;
+                        element: ReturnType<typeof createElementMock>;
+                    }>,
+                    create: jest.fn((type: string, createOptions: Record<string, unknown>) => {
+                        const element = createElementMock();
+
+                        group.created.push({ type, options: createOptions, element });
+
+                        return element;
+                    }),
                     update: jest.fn(),
                     submit: jest.fn().mockResolvedValue({}),
                 };
 
-                elementGroups.push(group);
+                groups.push(group);
 
                 return group;
             }),
             confirmPayment: jest.fn().mockResolvedValue({
                 paymentIntent: { client_secret: 'pi_test_secret_abc', status: 'succeeded' },
             }),
+            confirmCardPayment: jest.fn().mockResolvedValue({
+                paymentIntent: { client_secret: 'pi_test_secret_abc', status: 'succeeded' },
+            }),
             retrievePaymentIntent: jest
                 .fn()
                 .mockResolvedValue({ paymentIntent: { status: 'requires_payment_method' } }),
         };
-        stripeConstructor = jest.fn(() => stripeClient);
-        win = Object.assign(window, { Stripe: stripeConstructor });
+
+        const win: SplitStripeWindow = Object.assign(window, {
+            Stripe: jest.fn(() => stripeClient),
+        });
+
         delete win.sqSplitStripeClient;
 
         state = {
@@ -103,10 +133,7 @@ describe('StripeOCSSplitPaymentStrategy', () => {
                 grandTotal: 349,
                 isStoreCreditApplied: false,
             })),
-            getCart: jest.fn(() => ({
-                id: 'cart-1',
-                currency: { code: 'GBP', decimalPlaces: 2 },
-            })),
+            getCart: jest.fn(() => ({ id: 'cart-1', currency: { code: 'GBP', decimalPlaces: 2 } })),
             getBillingAddress: jest.fn(() => ({
                 firstName: 'Jane',
                 lastName: 'Sample',
@@ -129,248 +156,277 @@ describe('StripeOCSSplitPaymentStrategy', () => {
         };
 
         split = {
-            payInFullContainerId: 'full',
-            spreadContainerId: 'spread',
-            spreadMessagingContainerId: 'msg',
+            rowContainerIds: {
+                [SplitRow.Card]: 'card',
+                [SplitRow.ApplePay]: 'apple',
+                [SplitRow.GooglePay]: 'google',
+                [SplitRow.Klarna]: 'klarna',
+                [SplitRow.Clearpay]: 'clearpay',
+            },
+            cardContainerIds: {
+                number: 'card-number',
+                expiry: 'card-expiry',
+                cvc: 'card-cvc',
+                error: 'card-error',
+            },
+            walletProbeContainerId: 'probe',
             render: jest.fn(),
             onGroupSelect: jest.fn(),
-            onGroupUnavailable: jest.fn(),
+            onReady: jest.fn(),
+            onWalletAvailability: jest.fn(),
+            onRowUnavailable: jest.fn(),
+            setSubmitHidden: jest.fn(),
+            requestSubmit: jest.fn(),
+            handleRowSelect: jest.fn(),
+            handleCollapse: jest.fn(),
+            handleAmountUpdate: jest.fn(),
+            onError: jest.fn(),
         };
-
-        strategy = new StripeOCSSplitPaymentStrategy(service, win);
+        strategy = new StripeOCSSplitPaymentStrategy(service);
     });
 
     const init = () => strategy.initialize({ methodId, gatewayId, stripeocssplit: split });
 
-    it('creates Stripe with the sandbox testing assistant switched off', async () => {
+    const completeCard = () => {
+        const number = lastCreated('cardNumber');
+        const expiry = lastCreated('cardExpiry');
+        const cvc = lastCreated('cardCvc');
+
+        number?.element.handlers.change({ complete: true, brand: 'visa' });
+        expiry?.element.handlers.change({ complete: true });
+        cvc?.element.handlers.change({ complete: true });
+    };
+
+    it('mounts nothing until a row is picked, then asks Stripe which wallets exist', async () => {
         await init();
 
-        expect(stripeConstructor).toHaveBeenCalledWith('pk_test_123', {
-            stripeAccount: 'acct_test',
-            locale: 'en',
-            developerTools: { assistant: { enabled: false } },
+        expect(split.onReady).toHaveBeenCalled();
+        expect(lastCreated('cardNumber')).toBeUndefined();
+        expect(lastCreated('payment')).toBeUndefined();
+
+        const probe = lastCreated('expressCheckout');
+
+        expect(probe?.options).toMatchObject({
+            paymentMethods: expect.objectContaining({
+                applePay: 'auto',
+                googlePay: 'auto',
+                link: 'never',
+                amazonPay: 'never',
+                paypal: 'never',
+            }),
         });
+
+        probe?.element.handlers.ready({ availablePaymentMethods: { googlePay: true } });
+
+        expect(split.onWalletAvailability).toHaveBeenCalledWith({
+            apple_pay: false,
+            google_pay: true,
+        });
+        expect(probe?.element.destroy).toHaveBeenCalled();
     });
 
-    it('mounts two deferred-intent Payment Elements that each exclude the other section types', async () => {
+    it('mounts separate card fields with no brand icon for the Card row', async () => {
         await init();
+        strategy.selectRow(SplitRow.Card);
 
-        expect(elementGroups).toHaveLength(2);
-        expect(elementGroups[0].options).toMatchObject({
-            mode: 'payment',
-            amount: 34900,
-            currency: 'gbp',
-            captureMethod: 'automatic',
-        });
-        expect(elementGroups[0].options).not.toHaveProperty('paymentMethodTypes');
-        expect(elementGroups[1].options).not.toHaveProperty('paymentMethodTypes');
+        expect(lastCreated('cardNumber')?.options).toMatchObject({ showIcon: false, disableLink: true });
+        expect(lastCreated('cardNumber')?.element.mount).toHaveBeenCalledWith('#card-number');
+        expect(lastCreated('cardExpiry')?.element.mount).toHaveBeenCalledWith('#card-expiry');
+        expect(lastCreated('cardCvc')?.element.mount).toHaveBeenCalledWith('#card-cvc');
+        expect(lastCreated('payment')).toBeUndefined();
+        expect(split.setSubmitHidden).toHaveBeenCalledWith(false);
+    });
 
-        const fullExcluded = elementGroups[0].options.excludedPaymentMethodTypes as string[];
-        const spreadExcluded = elementGroups[1].options.excludedPaymentMethodTypes as string[];
+    it.each([
+        [SplitRow.Klarna, 'klarna'],
+        [SplitRow.Clearpay, 'afterpay_clearpay'],
+    ])('mounts a Payment Element limited to %s', async (row, type) => {
+        await init();
+        strategy.selectRow(row);
 
-        expect(fullExcluded).not.toContain('card');
-        expect(fullExcluded).toEqual(
-            expect.arrayContaining(['klarna', 'afterpay_clearpay', 'affirm']),
-        );
-        expect(spreadExcluded).not.toContain('klarna');
-        expect(spreadExcluded).not.toContain('afterpay_clearpay');
-        expect(spreadExcluded).toEqual(
+        const group = groups[groups.length - 1];
+        const excluded = group.options.excludedPaymentMethodTypes as string[];
+
+        expect(group.options).toMatchObject({ mode: 'payment', amount: 34900, currency: 'gbp' });
+        expect(group.options).not.toHaveProperty('paymentMethodTypes');
+        expect(excluded).not.toContain(type);
+        expect(excluded).toEqual(
             expect.arrayContaining(['card', 'affirm', 'revolut_pay', 'amazon_pay', 'paypal']),
         );
-        expect(elementGroups[1].options).toMatchObject({
-            mode: 'payment',
-            amount: 34900,
+        expect(lastCreated('payment')?.options).toMatchObject({
+            wallets: { applePay: 'never', googlePay: 'never', link: 'never' },
         });
-        expect(elementGroups[0].element.mount).toHaveBeenCalledWith('#full');
-        expect(elementGroups[1].element.mount).toHaveBeenCalledWith('#spread');
-        expect(elementGroups[1].create).toHaveBeenCalledWith(
-            'paymentMethodMessaging',
-            expect.objectContaining({ amount: 34900, currency: 'GBP', countryCode: 'GB' }),
-        );
     });
 
-    it('offers Apple Pay and Google Pay in Pay in full only, and never Link', async () => {
+    it('unmounts the previous row when another is picked', async () => {
         await init();
+        strategy.selectRow(SplitRow.Card);
 
-        const fullOptions = elementGroups[0].create.mock.calls[0][1];
-        const spreadOptions = elementGroups[1].create.mock.calls[0][1];
+        const number = lastCreated('cardNumber');
 
-        expect(fullOptions.wallets).toEqual({ applePay: 'auto', googlePay: 'auto', link: 'never' });
-        expect(fullOptions.layout.defaultCollapsed).toBe(false);
-        expect(spreadOptions.wallets).toEqual({
-            applePay: 'never',
-            googlePay: 'never',
-            link: 'never',
-        });
-        expect(spreadOptions.layout.defaultCollapsed).toBe(true);
+        strategy.selectRow(SplitRow.Klarna);
+
+        expect(number?.element.unmount).toHaveBeenCalled();
+        expect(number?.element.destroy).toHaveBeenCalled();
     });
 
-    it('pays by card through the Pay in full element by default', async () => {
+    it('limits a wallet row to its own wallet and hides the place order button', async () => {
         await init();
-        service.submitPayment.mockRejectedValueOnce({
-            body: {
-                errors: [{ code: 'additional_action_required' }],
-                additional_action_required: {
-                    type: 'additional_action_requires_payment_method',
-                    data: { token: 'pi_test_secret_abc', redirect_url: 'https://return.example' },
+        strategy.selectRow(SplitRow.ApplePay);
+
+        expect(lastCreated('expressCheckout')?.options).toMatchObject({
+            paymentMethods: expect.objectContaining({ applePay: 'auto', googlePay: 'never' }),
+        });
+        expect(split.setSubmitHidden).toHaveBeenLastCalledWith(true);
+    });
+
+    it('keeps the wallet sheet shut until the terms box is ticked', async () => {
+        document.body.insertAdjacentHTML('beforeend', '<input id="terms" type="checkbox" />');
+        await init();
+        strategy.selectRow(SplitRow.GooglePay);
+
+        const wallet = lastCreated('expressCheckout');
+        const resolve = jest.fn();
+
+        wallet?.element.handlers.click({ resolve });
+
+        expect(resolve).not.toHaveBeenCalled();
+        expect(split.requestSubmit).toHaveBeenCalledTimes(1);
+
+        (document.getElementById('terms') as HTMLInputElement).checked = true;
+        wallet?.element.handlers.click({ resolve });
+
+        expect(resolve).toHaveBeenCalledTimes(1);
+    });
+
+    describe('paying by card', () => {
+        beforeEach(async () => {
+            await init();
+            strategy.selectRow(SplitRow.Card);
+        });
+
+        it('stops before an order is created when the card is incomplete', async () => {
+            await expect(strategy.execute({})).rejects.toThrow('full card details');
+
+            expect(service.submitOrder).not.toHaveBeenCalled();
+            expect(document.getElementById('card-error')?.textContent).toContain('full card');
+        });
+
+        it('refuses card networks that are not Visa, Mastercard or Amex', async () => {
+            completeCard();
+            lastCreated('cardNumber')?.element.handlers.change({
+                complete: true,
+                brand: 'discover',
+            });
+
+            await expect(strategy.execute({})).rejects.toThrow('Visa or Mastercard');
+            expect(service.submitOrder).not.toHaveBeenCalled();
+        });
+
+        it('submits the order and confirms the card against the BigCommerce intent', async () => {
+            completeCard();
+            service.submitPayment
+                .mockRejectedValueOnce(additionalAction)
+                .mockResolvedValueOnce(undefined);
+
+            await strategy.execute({ useStoreCredit: false });
+
+            expect(service.submitOrder).toHaveBeenCalled();
+            expect(stripeClient.confirmCardPayment).toHaveBeenCalledWith(
+                'pi_test_secret_abc',
+                expect.objectContaining({
+                    payment_method: expect.objectContaining({
+                        billing_details: expect.objectContaining({ name: 'Jane Sample' }),
+                    }),
+                }),
+            );
+            expect(service.submitPayment).toHaveBeenLastCalledWith(
+                expect.objectContaining({
+                    paymentData: {
+                        formattedPayload: expect.objectContaining({
+                            method: 'card',
+                            confirm: false,
+                        }),
+                    },
+                }),
+            );
+        });
+
+        it('shows the decline message when Stripe refuses the card', async () => {
+            completeCard();
+            service.submitPayment.mockRejectedValueOnce(additionalAction);
+            stripeClient.confirmCardPayment.mockResolvedValueOnce({
+                error: { message: 'Your card has been declined.', type: 'card_error' },
+            });
+
+            await expect(strategy.execute({})).rejects.toThrow('declined');
+        });
+    });
+
+    it('confirms a Klarna row through its Payment Element and sends klarna to BigCommerce', async () => {
+        await init();
+        strategy.selectRow(SplitRow.Klarna);
+        service.submitPayment
+            .mockRejectedValueOnce({
+                body: {
+                    errors: [{ code: 'additional_action_required' }],
+                    additional_action_required: {
+                        data: {
+                            token: 'pi_test_secret_abc',
+                            redirect_url: 'https://bigpay/return',
+                        },
+                    },
                 },
-            },
-        });
+            })
+            .mockResolvedValueOnce(undefined);
 
-        await strategy.execute({ payment: { methodId, gatewayId } });
+        await strategy.execute({});
 
-        expect(elementGroups[0].submit).toHaveBeenCalled();
-        expect(elementGroups[1].submit).not.toHaveBeenCalled();
-        expect(service.submitOrder).toHaveBeenCalled();
+        expect(groups[groups.length - 1].submit).toHaveBeenCalled();
         expect(stripeClient.confirmPayment).toHaveBeenCalledWith(
             expect.objectContaining({
-                elements: elementGroups[0],
                 clientSecret: 'pi_test_secret_abc',
-                redirect: 'if_required',
-                confirmParams: expect.objectContaining({ return_url: 'https://return.example' }),
+                confirmParams: expect.objectContaining({ return_url: 'https://bigpay/return' }),
             }),
-        );
-        expect(service.submitPayment).toHaveBeenLastCalledWith({
-            methodId,
-            paymentData: {
-                formattedPayload: {
-                    cart_id: 'cart-1',
-                    confirm: false,
-                    method: 'card',
-                    vault_payment_instrument: false,
-                    credit_card_token: { token: 'pi_test_secret_abc' },
-                },
-            },
-        });
-    });
-
-    it('switches to Spread the cost when the shopper opens Klarna, and collapses Pay in full', async () => {
-        await init();
-
-        elementGroups[1].element.handlers.change({ collapsed: false, value: { type: 'klarna' } });
-
-        expect(elementGroups[0].element.collapse).toHaveBeenCalled();
-        expect(split.onGroupSelect).toHaveBeenCalledWith(SplitGroup.SpreadTheCost);
-        expect(strategy.getSelectedSubMethodId()).toBe('klarna');
-
-        service.submitPayment.mockRejectedValueOnce({
-            body: {
-                errors: [{ code: 'additional_action_required' }],
-                additional_action_required: { data: { token: 'pi_test_secret_abc' } },
-            },
-        });
-
-        await strategy.execute({ payment: { methodId, gatewayId } });
-
-        expect(elementGroups[1].submit).toHaveBeenCalled();
-        expect(stripeClient.confirmPayment).toHaveBeenCalledWith(
-            expect.objectContaining({ elements: elementGroups[1] }),
         );
         expect(service.submitPayment.mock.calls[0][0].paymentData.formattedPayload.method).toBe(
             'klarna',
         );
     });
 
-    it('sends wallet payments to BigCommerce as card payments', async () => {
+    it('closes the wallet sheet when the order fails', async () => {
         await init();
+        strategy.selectRow(SplitRow.ApplePay);
 
-        elementGroups[0].element.handlers.change({
-            collapsed: false,
-            value: { type: 'apple_pay' },
-        });
-        await strategy.execute({ payment: { methodId, gatewayId } });
+        const paymentFailed = jest.fn();
 
-        expect(service.submitPayment.mock.calls[0][0].paymentData.formattedPayload.method).toBe(
-            'card',
-        );
+        lastCreated('expressCheckout')?.element.handlers.confirm({ paymentFailed });
+        service.submitOrder.mockRejectedValueOnce(new Error('nope'));
+
+        await expect(strategy.execute({})).rejects.toThrow('nope');
+        expect(paymentFailed).toHaveBeenCalledWith({ reason: 'fail' });
     });
 
-    it('shows the Stripe message and does not submit the order when validation fails', async () => {
+    it('pushes a new total to Stripe', async () => {
         await init();
-        elementGroups[0].submit.mockResolvedValueOnce({
-            error: { message: 'Your card number is incomplete.' },
-        });
+        strategy.selectRow(SplitRow.Klarna);
 
-        await expect(strategy.execute({ payment: { methodId, gatewayId } })).rejects.toMatchObject({
-            message: 'Your card number is incomplete.',
-        });
-        expect(service.submitOrder).not.toHaveBeenCalled();
+        const update = (split.handleAmountUpdate as jest.Mock).mock.calls[0][0] as (
+            amount: number,
+        ) => void;
+
+        update(29900);
+
+        expect(groups[groups.length - 1].update).toHaveBeenCalledWith({ amount: 29900 });
     });
 
-    it('surfaces a decline from Stripe', async () => {
-        await init();
-        service.submitPayment.mockRejectedValueOnce({
-            body: {
-                errors: [{ code: 'additional_action_required' }],
-                additional_action_required: { data: { token: 'pi_test_secret_abc' } },
-            },
+    describe('sanitiseAppearance', () => {
+        it('drops colour variables that are not colours', () => {
+            const cleaned = sanitiseAppearance({
+                variables: { colorText: '#000000', colorBackground: '0 1px 2px rgba(0,0,0,.1)' },
+            });
+
+            expect(cleaned.variables).toEqual({ colorText: '#000000' });
         });
-        stripeClient.confirmPayment.mockResolvedValueOnce({
-            error: { type: 'card_error', message: 'Your card was declined.' },
-        });
-
-        await expect(strategy.execute({ payment: { methodId, gatewayId } })).rejects.toMatchObject({
-            message: 'Your card was declined.',
-        });
-    });
-
-    it('hides Spread the cost when Stripe has no plan for the basket', async () => {
-        await init();
-
-        elementGroups[1].element.handlers.loaderror();
-
-        expect(split.onGroupUnavailable).toHaveBeenCalledWith(SplitGroup.SpreadTheCost);
-    });
-
-    it('keeps the Stripe amount in step with the basket total', async () => {
-        await init();
-
-        (state.getCheckoutOrThrow as jest.Mock).mockReturnValue({
-            outstandingBalance: 424,
-            grandTotal: 424,
-            isStoreCreditApplied: false,
-        });
-        await strategy.execute({ payment: { methodId, gatewayId } });
-
-        expect(elementGroups[0].update).toHaveBeenCalledWith({ amount: 42400 });
-        expect(elementGroups[1].update).toHaveBeenCalledWith({ amount: 42400 });
-    });
-
-    it('does not need finalising', async () => {
-        await expect(strategy.finalize()).rejects.toMatchObject({
-            type: 'order_finalization_not_required',
-        });
-    });
-
-    it('unmounts both elements on deinitialize', async () => {
-        await init();
-        await strategy.deinitialize();
-
-        expect(elementGroups[0].element.destroy).toHaveBeenCalled();
-        expect(elementGroups[1].element.destroy).toHaveBeenCalled();
-    });
-});
-
-describe('sanitiseAppearance', () => {
-    it('drops colour variables that are not plain CSS colours', () => {
-        const result = sanitiseAppearance({
-            variables: {
-                colorPrimary: 'rgba(0, 0, 255, 0) 0px 1px 1px 0px inset',
-                colorText: '#333333',
-                colorDanger: 'rgb(200, 0, 0)',
-                fontFamily: 'Arial',
-            },
-        });
-
-        expect(result.variables).toEqual({
-            colorText: '#333333',
-            colorDanger: 'rgb(200, 0, 0)',
-            fontFamily: 'Arial',
-        });
-    });
-
-    it('returns appearance without variables unchanged', () => {
-        expect(sanitiseAppearance(undefined)).toBeUndefined();
-        expect(sanitiseAppearance({ rules: {} })).toEqual({ rules: {} });
     });
 });

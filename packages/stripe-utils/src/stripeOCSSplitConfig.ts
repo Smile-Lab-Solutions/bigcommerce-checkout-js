@@ -97,6 +97,55 @@ export const KNOWN_STRIPE_PAYMENT_METHOD_TYPES = [
     'zip',
 ];
 
+/**
+ * Rows of the split layout. Each row is one instasmile-styled radio row; the section it belongs to is
+ * fixed here. Card uses Stripe's separate card number, expiry and security code fields (static logos,
+ * no cycling brand icon). Apple Pay and Google Pay use Stripe's Express Checkout Element and are
+ * shown only when the device supports them. Klarna and Clearpay mount a Payment Element limited to
+ * that one method when the row is picked.
+ */
+export enum SplitRow {
+    Card = 'card',
+    ApplePay = 'apple_pay',
+    GooglePay = 'google_pay',
+    Klarna = 'klarna',
+    Clearpay = 'afterpay_clearpay',
+}
+
+export const SPLIT_ROWS: Record<SplitGroup, SplitRow[]> = {
+    [SplitGroup.PayInFull]: [SplitRow.Card, SplitRow.ApplePay, SplitRow.GooglePay],
+    [SplitGroup.SpreadTheCost]: [SplitRow.Klarna, SplitRow.Clearpay],
+};
+
+export const WALLET_ROWS: SplitRow[] = [SplitRow.ApplePay, SplitRow.GooglePay];
+
+/** Rows that mount a Payment Element limited to a single Stripe payment method type. */
+export const PAYMENT_ELEMENT_ROWS: SplitRow[] = [SplitRow.Klarna, SplitRow.Clearpay];
+
+export function getRowGroup(row: SplitRow): SplitGroup {
+    return SPLIT_ROWS[SplitGroup.PayInFull].includes(row)
+        ? SplitGroup.PayInFull
+        : SplitGroup.SpreadTheCost;
+}
+
+export function isWalletRow(row: SplitRow): boolean {
+    return WALLET_ROWS.includes(row);
+}
+
+/** Every known Stripe type except the one this row uses, for a single-method Payment Element. */
+export function getExcludedPaymentMethodTypesForRow(row: SplitRow): string[] {
+    return KNOWN_STRIPE_PAYMENT_METHOD_TYPES.filter((type) => type !== row);
+}
+
+/** Card networks the card row refuses (Stripe's `brand` values). Visa, Mastercard and Amex are fine. */
+export const BLOCKED_CARD_BRANDS = ['discover', 'diners', 'jcb', 'unionpay'];
+
+/** Instalment count shown on each spread row (Klarna Pay in 3, Clearpay Pay in 4). */
+export const SPREAD_INSTALMENTS: Partial<Record<SplitRow, number>> = {
+    [SplitRow.Klarna]: 3,
+    [SplitRow.Clearpay]: 4,
+};
+
 /** Stripe types to hide in a group: everything known that is not in the group's allow-list. */
 export function getExcludedPaymentMethodTypes(group: SplitGroup): string[] {
     const allowed = SPLIT_PAYMENT_METHOD_TYPES[group];

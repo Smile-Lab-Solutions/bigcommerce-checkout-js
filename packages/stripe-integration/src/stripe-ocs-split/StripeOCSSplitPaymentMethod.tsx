@@ -1,7 +1,9 @@
+/* eslint-disable @typescript-eslint/naming-convention */
 import { type PaymentInitializeOptions } from '@bigcommerce/checkout-sdk';
 import { noop, some } from 'lodash';
 import React, {
     type FunctionComponent,
+    type ReactNode,
     useCallback,
     useContext,
     useEffect,
@@ -16,7 +18,13 @@ import {
     isInstrumentCardNumberRequiredSelector,
 } from '@bigcommerce/checkout/instrument-utils';
 import { type PaymentMethodProps } from '@bigcommerce/checkout/payment-integration-api';
-import { SplitGroup, toMinorUnits } from '@bigcommerce/checkout/stripe-utils';
+import {
+    getRowGroup,
+    SplitGroup,
+    SplitRow,
+    SPREAD_INSTALMENTS,
+    toMinorUnits,
+} from '@bigcommerce/checkout/stripe-utils';
 import { AccordionContext, ChecklistSkeleton } from '@bigcommerce/checkout/ui';
 
 import {
@@ -25,18 +33,42 @@ import {
     getFonts,
 } from '../stripe-ocs/getStripeOCSStyles';
 
+import { LOGO_APPLE_PAY, LOGO_GOOGLE_PAY, LOGO_MASTERCARD, LOGO_VISA } from './splitLogos';
 import { createStripeOCSSplitPaymentStrategy } from './StripeOCSSplitPaymentStrategy';
 import { type WithStripeOCSSplitInitializeOptions } from './stripeSplitTypes';
 
 /* Copy: plain British English, no em dashes, lower-case instasmile. */
 export const SPLIT_COPY = {
     payInFullHeading: 'Pay in full',
+    payInFullIntro: 'Pay now by card, Apple Pay or Google Pay.',
     payInFullNote: 'All transactions are secure and encrypted.',
     spreadHeading: 'Spread the cost',
     spreadIntro:
         'Choose a plan that works for you. The provider shows the full terms before you agree.',
     spreadStatus: "Subject to status. You'll apply securely with the provider.",
+    cardLabel: 'Card',
+    cardNumberLabel: 'Card number',
+    cardExpiryLabel: 'Expiry date',
+    cardCvcLabel: 'Security code',
+    applePayLabel: 'Apple Pay',
+    applePayHint: 'Tap the Apple Pay button to confirm with Face ID or Touch ID.',
+    googlePayLabel: 'Google Pay',
+    googlePayHint: 'Tap the Google Pay button to confirm.',
+    klarnaTitle: 'Pay in 3 or in 30 days',
+    klarnaHint:
+        'You will continue to Klarna to apply. Klarna shows the full terms before you agree.',
+    clearpayTitle: 'Pay in 4',
+    clearpayHint:
+        'You will continue to Clearpay to apply. Clearpay shows the full terms before you agree.',
 };
+
+const DEFAULT_ROW = SplitRow.Card;
+const ROW_ORDER_FULL = [SplitRow.Card, SplitRow.ApplePay, SplitRow.GooglePay];
+const ROW_ORDER_SPREAD = [SplitRow.Klarna, SplitRow.Clearpay];
+
+function formatPounds(minorUnits: number): string {
+    return `£${(minorUnits / 100).toFixed(2)}`;
+}
 
 export const StripeOCSSplitPaymentMethod: FunctionComponent<PaymentMethodProps> = ({
     paymentForm,
@@ -48,15 +80,17 @@ export const StripeOCSSplitPaymentMethod: FunctionComponent<PaymentMethodProps> 
 }) => {
     const collapseAll = useRef<() => void>();
     const updateAmount = useRef<(amount: number) => void>();
+    const selectRowRef = useRef<(row: SplitRow) => void>();
     const { onToggle, selectedItemId } = useContext(AccordionContext);
     const [isLoading, setIsLoading] = useState(false);
-    const [isSpreadAvailable, setIsSpreadAvailable] = useState(true);
+    const [isReady, setIsReady] = useState(false);
+    const [selectedRow, setSelectedRow] = useState<SplitRow>(DEFAULT_ROW);
+    const [unavailable, setUnavailable] = useState<SplitRow[]>([]);
+    const [wallets, setWallets] = useState({ apple_pay: false, google_pay: false });
     const { enhancedThemeV1 } = useThemeContext();
     const methodSelector = `${method.gateway}-${method.id}`;
     const containerId = `${methodSelector}-component-field`;
-    const payInFullContainerId = `${methodSelector}-pay-in-full`;
-    const spreadContainerId = `${methodSelector}-spread-the-cost`;
-    const spreadMessagingContainerId = `${methodSelector}-spread-the-cost-message`;
+    const idFor = (suffix: string) => `${methodSelector}-${suffix}`;
 
     const {
         hidePaymentSubmitButton,
@@ -74,21 +108,44 @@ export const StripeOCSSplitPaymentMethod: FunctionComponent<PaymentMethodProps> 
     const cart = getCart();
     const outstanding = checkout ? checkout.outstandingBalance : 0;
     const amountInMinorUnits = toMinorUnits(outstanding || 0, cart?.currency.decimalPlaces ?? 2);
+    const isMethodActive = selectedItemId === methodSelector;
 
-    // INFO: when another BigCommerce method (for example PayPal) is picked, collapse both elements.
+    const paymentFormRef = useRef(paymentForm);
+
+    paymentFormRef.current = paymentForm;
+
+    // INFO: when another BigCommerce method (for example PayPal) is picked, unmount the Stripe elements.
     useEffect(() => {
         if (selectedItemId && selectedItemId !== methodSelector) {
             collapseAll.current?.();
         }
     }, [selectedItemId, methodSelector]);
 
+    // INFO: mount the picked row once Stripe is ready, and again when the method is picked again.
+    useEffect(() => {
+        if (isReady && isMethodActive) {
+            selectRowRef.current?.(selectedRow);
+        }
+    }, [isReady, isMethodActive, selectedRow]);
+
     useEffect(() => {
         updateAmount.current?.(amountInMinorUnits);
     }, [amountInMinorUnits]);
 
     const renderSubmitButton = useCallback(() => {
-        paymentForm.hidePaymentSubmitButton(method, false);
-    }, [paymentForm, method]);
+        paymentFormRef.current.hidePaymentSubmitButton(method, false);
+    }, [method]);
+
+    const setSubmitHidden = useCallback(
+        (hidden: boolean) => {
+            paymentFormRef.current.hidePaymentSubmitButton(method, hidden);
+        },
+        [method],
+    );
+
+    const requestSubmit = useCallback(() => {
+        paymentFormRef.current.submitForm();
+    }, []);
 
     const selectedItemIdRef = useRef(selectedItemId);
     const onToggleRef = useRef(onToggle);
@@ -103,9 +160,25 @@ export const StripeOCSSplitPaymentMethod: FunctionComponent<PaymentMethodProps> 
         }
     }, [methodSelector]);
 
+    const rowContainerIds: Record<SplitRow, string> = {
+        [SplitRow.Card]: idFor('row-card'),
+        [SplitRow.ApplePay]: idFor('row-apple-pay'),
+        [SplitRow.GooglePay]: idFor('row-google-pay'),
+        [SplitRow.Klarna]: idFor('row-klarna'),
+        [SplitRow.Clearpay]: idFor('row-clearpay'),
+    };
+    const cardContainerIds = {
+        number: idFor('card-number'),
+        expiry: idFor('card-expiry'),
+        cvc: idFor('card-cvc'),
+        error: idFor('card-error'),
+    };
+    const walletProbeContainerId = idFor('wallet-probe');
+
     const initializeSplitPayment = useCallback(
         async (options: PaymentInitializeOptions) => {
             setIsLoading(true);
+            setIsReady(false);
 
             const theme = enhancedThemeV1 ? CheckoutTheme.ENHANCED_THEME_V1 : CheckoutTheme.DEFAULT;
 
@@ -113,19 +186,25 @@ export const StripeOCSSplitPaymentMethod: FunctionComponent<PaymentMethodProps> 
                 ...options,
                 integrations: [createStripeOCSSplitPaymentStrategy],
                 stripeocssplit: {
-                    payInFullContainerId,
-                    spreadContainerId,
-                    spreadMessagingContainerId,
+                    rowContainerIds,
+                    cardContainerIds,
+                    walletProbeContainerId,
                     appearance: getAppearanceForOCSElement(containerId, theme),
                     fonts: getFonts(),
                     onError: onUnhandledError,
                     render: renderSubmitButton,
                     onGroupSelect: handleGroupSelect,
-                    onGroupUnavailable: (group: SplitGroup) => {
-                        if (group === SplitGroup.SpreadTheCost) {
-                            setIsSpreadAvailable(false);
-                        }
+                    onReady: () => setIsReady(true),
+                    handleRowSelect: (select: (row: SplitRow) => void) => {
+                        selectRowRef.current = select;
                     },
+                    onWalletAvailability: setWallets,
+                    onRowUnavailable: (row: SplitRow) => {
+                        setUnavailable((current) => [...current, row]);
+                        setSelectedRow((current) => (current === row ? DEFAULT_ROW : current));
+                    },
+                    setSubmitHidden,
+                    requestSubmit,
                     handleCollapse: (collapse: () => void) => {
                         collapseAll.current = collapse;
                     },
@@ -138,16 +217,16 @@ export const StripeOCSSplitPaymentMethod: FunctionComponent<PaymentMethodProps> 
 
             return checkoutService.initializePayment(splitOptions);
         },
+        // eslint-disable-next-line react-hooks/exhaustive-deps
         [
             containerId,
-            payInFullContainerId,
-            spreadContainerId,
-            spreadMessagingContainerId,
             enhancedThemeV1,
             checkoutService,
             onUnhandledError,
             renderSubmitButton,
             handleGroupSelect,
+            setSubmitHidden,
+            requestSubmit,
         ],
     );
 
@@ -155,33 +234,184 @@ export const StripeOCSSplitPaymentMethod: FunctionComponent<PaymentMethodProps> 
         return null;
     }
 
+    const isRowVisible = (row: SplitRow) => {
+        if (unavailable.includes(row)) {
+            return false;
+        }
+
+        if (row === SplitRow.ApplePay) {
+            return wallets.apple_pay;
+        }
+
+        if (row === SplitRow.GooglePay) {
+            return wallets.google_pay;
+        }
+
+        return true;
+    };
+
+    const renderRow = (
+        row: SplitRow,
+        title: string,
+        mark: ReactNode,
+        body: ReactNode,
+        hint?: string,
+    ) => {
+        const isOn = selectedRow === row;
+        const inputId = idFor(`radio-${row}`);
+
+        return (
+            <div
+                className={`sq-row${isOn ? ' is-on' : ''}`}
+                data-sq-group={getRowGroup(row)}
+                data-sq-row={row}
+                key={row}
+            >
+                <label className="sq-row__label" htmlFor={inputId}>
+                    <input
+                        checked={isOn}
+                        className="sq-row__radio"
+                        id={inputId}
+                        name={idFor('choice')}
+                        onChange={() => setSelectedRow(row)}
+                        type="radio"
+                        value={row}
+                    />
+                    <span className="sq-row__name">
+                        {title}
+                        {hint ? <small>{hint}</small> : null}
+                    </span>
+                    <span className="sq-row__mark">{mark}</span>
+                </label>
+                <div className="sq-row__body" hidden={!isOn}>
+                    {body}
+                </div>
+            </div>
+        );
+    };
+
+    const instalment = (row: SplitRow) => {
+        const count = SPREAD_INSTALMENTS[row] || 1;
+
+        return `${count} interest-free payments of ${formatPounds(
+            Math.round(amountInMinorUnits / count),
+        )}`;
+    };
+
+    const cardBody = (
+        <div className="sq-card">
+            <div className="sq-field">
+                <span className="sq-field__label">{SPLIT_COPY.cardNumberLabel}</span>
+                <div className="sq-input" id={cardContainerIds.number} />
+            </div>
+            <div className="sq-two">
+                <div className="sq-field">
+                    <span className="sq-field__label">{SPLIT_COPY.cardExpiryLabel}</span>
+                    <div className="sq-input" id={cardContainerIds.expiry} />
+                </div>
+                <div className="sq-field">
+                    <span className="sq-field__label">{SPLIT_COPY.cardCvcLabel}</span>
+                    <div className="sq-input" id={cardContainerIds.cvc} />
+                </div>
+            </div>
+            <p className="sq-card__error" hidden id={cardContainerIds.error} role="alert" />
+        </div>
+    );
+
+    const walletBody = (row: SplitRow, hint: string) => (
+        <div className="sq-wallet">
+            <div className="sq-wallet__button" id={rowContainerIds[row]} />
+            <p className="sq-hint">{hint}</p>
+        </div>
+    );
+
+    const spreadBody = (row: SplitRow, hint: string) => (
+        <div className="sq-spread">
+            <p className="sq-hint">{hint}</p>
+            <div className="sq-spread__element" id={rowContainerIds[row]} />
+        </div>
+    );
+
     const renderSections = () => (
         <div className="sq-split" data-sq-split="1" data-test="stripe-ocs-split">
             <section
-                aria-labelledby={`${payInFullContainerId}-heading`}
+                aria-labelledby={idFor('full-heading')}
                 className="sq-split-section sq-split-section--full"
                 data-sq-split-group={SplitGroup.PayInFull}
             >
-                <h3 className="sq-split-heading" id={`${payInFullContainerId}-heading`}>
+                <h3 className="sq-split-heading" id={idFor('full-heading')}>
                     {SPLIT_COPY.payInFullHeading}
                 </h3>
-                <div className="sq-split-element" id={payInFullContainerId} />
+                <p className="sq-split-intro">{SPLIT_COPY.payInFullIntro}</p>
+                <div aria-labelledby={idFor('full-heading')} className="sq-rows" role="radiogroup">
+                    {ROW_ORDER_FULL.filter(isRowVisible).map((row) => {
+                        if (row === SplitRow.Card) {
+                            return renderRow(
+                                row,
+                                SPLIT_COPY.cardLabel,
+                                <>
+                                    <img alt="Visa" height="22" src={LOGO_VISA} />
+                                    <img alt="Mastercard" height="22" src={LOGO_MASTERCARD} />
+                                </>,
+                                cardBody,
+                            );
+                        }
+
+                        if (row === SplitRow.ApplePay) {
+                            return renderRow(
+                                row,
+                                SPLIT_COPY.applePayLabel,
+                                <img alt="" height="22" src={LOGO_APPLE_PAY} />,
+                                walletBody(row, SPLIT_COPY.applePayHint),
+                            );
+                        }
+
+                        return renderRow(
+                            row,
+                            SPLIT_COPY.googlePayLabel,
+                            <img alt="" height="20" src={LOGO_GOOGLE_PAY} />,
+                            walletBody(row, SPLIT_COPY.googlePayHint),
+                        );
+                    })}
+                </div>
                 <p className="sq-split-note">{SPLIT_COPY.payInFullNote}</p>
             </section>
             <section
-                aria-labelledby={`${spreadContainerId}-heading`}
+                aria-labelledby={idFor('spread-heading')}
                 className="sq-split-section sq-split-section--spread"
                 data-sq-split-group={SplitGroup.SpreadTheCost}
-                hidden={!isSpreadAvailable}
+                hidden={!ROW_ORDER_SPREAD.some(isRowVisible)}
             >
-                <h3 className="sq-split-heading" id={`${spreadContainerId}-heading`}>
+                <h3 className="sq-split-heading" id={idFor('spread-heading')}>
                     {SPLIT_COPY.spreadHeading}
                 </h3>
                 <p className="sq-split-intro">{SPLIT_COPY.spreadIntro}</p>
-                <div className="sq-split-message" id={spreadMessagingContainerId} />
-                <div className="sq-split-element" id={spreadContainerId} />
+                <div
+                    aria-labelledby={idFor('spread-heading')}
+                    className="sq-rows"
+                    role="radiogroup"
+                >
+                    {ROW_ORDER_SPREAD.filter(isRowVisible).map((row) =>
+                        row === SplitRow.Klarna
+                            ? renderRow(
+                                  row,
+                                  SPLIT_COPY.klarnaTitle,
+                                  <span className="sq-pill sq-pill--klarna">Klarna</span>,
+                                  spreadBody(row, SPLIT_COPY.klarnaHint),
+                                  instalment(row),
+                              )
+                            : renderRow(
+                                  row,
+                                  SPLIT_COPY.clearpayTitle,
+                                  <span className="sq-pill sq-pill--clearpay">Clearpay</span>,
+                                  spreadBody(row, SPLIT_COPY.clearpayHint),
+                                  instalment(row),
+                              ),
+                    )}
+                </div>
                 <p className="sq-split-status">{SPLIT_COPY.spreadStatus}</p>
             </section>
+            <div aria-hidden="true" className="sq-probe" id={walletProbeContainerId} />
         </div>
     );
 
@@ -227,17 +457,39 @@ export const StripeOCSSplitPaymentMethod: FunctionComponent<PaymentMethodProps> 
             <style>
                 {`
                     .custom-checklist-item#radio-${methodSelector} { border: none; }
-                    .sq-split { padding: 16px 16px 0; }
+                    .sq-split { padding: 16px 16px 0; font-family: inherit; color: #14181E; }
                     .sq-split-section { margin: 0 0 24px; }
-                    .sq-split-section[hidden] { display: none; }
-                    .sq-split-heading { margin: 0 0 8px; font-size: 16px; font-weight: 700; line-height: 1.3; }
-                    .sq-split-intro, .sq-split-note, .sq-split-status { margin: 8px 0 0; font-size: 13px; line-height: 1.45; color: #4A5565; }
-                    .sq-split-intro { margin: 0 0 12px; }
-                    .sq-split-message:empty { display: none; }
-                    .sq-split-message { margin: 0 0 12px; }
+                    .sq-split-section[hidden], .sq-row__body[hidden], .sq-card__error[hidden] { display: none; }
+                    .sq-split-heading { margin: 0 0 4px; font-size: 17px; font-weight: 800; line-height: 1.3; }
+                    .sq-split-intro { margin: 0 0 10px; font-size: 13px; line-height: 1.45; color: #454749; }
+                    .sq-split-note, .sq-split-status { margin: 10px 0 0; font-size: 13px; line-height: 1.45; color: #454749; }
+                    .sq-rows { border: 1px solid #E5E7EB; border-radius: 12px; overflow: hidden; background: #fff; }
+                    .sq-row { border-top: 1px solid #E5E7EB; }
+                    .sq-row:first-child { border-top: 0; }
+                    .sq-row.is-on { background: #F4F9FB; }
+                    .sq-row__label { display: flex; align-items: center; gap: 12px; padding: 14px; min-height: 56px; margin: 0; cursor: pointer; }
+                    .sq-row__radio { width: 20px; height: 20px; margin: 0; flex: none; accent-color: #14181E; }
+                    .sq-row__name { flex: 1; min-width: 0; font-weight: 600; font-size: 15px; line-height: 1.3; }
+                    .sq-row__name small { display: block; margin-top: 2px; font-weight: 400; font-size: 13px; color: #454749; }
+                    .sq-row__mark { flex: none; display: flex; align-items: center; gap: 4px; }
+                    .sq-row__mark img { height: 22px; width: auto; }
+                    .sq-row__body { padding: 0 14px 16px 46px; font-size: 14px; color: #3D4350; }
+                    .sq-field { margin: 0 0 12px; }
+                    .sq-field__label { display: block; margin: 0 0 4px; font-size: 14px; color: #30313D; }
+                    .sq-input { height: 48px; padding: 14px 12px; background: #fff; border: 1px solid #D1D5DB; border-radius: 8px; box-shadow: 0 1px 2px rgba(0,0,0,.04); box-sizing: border-box; }
+                    .sq-input.is-focus { border-color: #14181E; box-shadow: 0 0 0 2px rgba(20,24,30,.15); }
+                    .sq-input.is-invalid { border-color: #B42318; }
+                    .sq-two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+                    .sq-card__error { margin: 0; font-size: 13px; color: #B42318; }
+                    .sq-hint { margin: 0 0 8px; font-size: 14px; color: #3D4350; }
+                    .sq-wallet__button { min-height: 48px; margin: 0 0 8px; }
+                    .sq-spread__element { position: absolute; left: -9999px; width: 320px; height: 1px; overflow: hidden; }
+                    .sq-pill { display: inline-flex; align-items: center; justify-content: center; height: 24px; padding: 0 10px; border-radius: 6px; font-size: 13px; font-weight: 800; letter-spacing: -.01em; white-space: nowrap; }
+                    .sq-pill--klarna { background: #FFB3C7; color: #0B051D; }
+                    .sq-pill--clearpay { background: #B2FCE4; color: #000; }
+                    .sq-probe { position: absolute; left: -9999px; top: 0; width: 320px; height: 48px; overflow: hidden; }
                     @media (min-width: 801px) {
                         .sq-split-section { margin-bottom: 28px; }
-                        .sq-split-heading { font-size: 17px; }
                     }
                 `}
             </style>

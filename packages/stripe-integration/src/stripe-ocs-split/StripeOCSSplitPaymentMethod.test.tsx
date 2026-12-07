@@ -113,7 +113,12 @@ describe('instasmile split Stripe payment step', () => {
             screen.getByRole('heading', { name: SPLIT_COPY.payInFullHeading }),
         ).toBeInTheDocument();
         expect(screen.getByRole('heading', { name: SPLIT_COPY.spreadHeading })).toBeInTheDocument();
+        expect(screen.getByText(SPLIT_COPY.payInFullIntro)).toBeInTheDocument();
         expect(screen.getByText(SPLIT_COPY.spreadIntro)).toBeInTheDocument();
+        expect(screen.getByLabelText(/^Card/)).toBeInTheDocument();
+        expect(screen.getByText(SPLIT_COPY.klarnaTitle)).toBeInTheDocument();
+        expect(screen.getByText(SPLIT_COPY.clearpayTitle)).toBeInTheDocument();
+        expect(screen.queryByText(/affirm|amazon|revolut/i)).not.toBeInTheDocument();
         expect(screen.getByText(SPLIT_COPY.spreadStatus)).toBeInTheDocument();
         expect(initializePayment).toHaveBeenCalledWith(
             expect.objectContaining({
@@ -121,8 +126,12 @@ describe('instasmile split Stripe payment step', () => {
                 methodId,
                 integrations: [createStripeOCSSplitPaymentStrategy],
                 stripeocssplit: expect.objectContaining({
-                    payInFullContainerId: 'stripeocs-optimized_checkout-pay-in-full',
-                    spreadContainerId: 'stripeocs-optimized_checkout-spread-the-cost',
+                    rowContainerIds: expect.objectContaining({
+                        klarna: 'stripeocs-optimized_checkout-row-klarna',
+                    }),
+                    cardContainerIds: expect.objectContaining({
+                        number: 'stripeocs-optimized_checkout-card-number',
+                    }),
                 }),
             }),
         );
@@ -148,7 +157,7 @@ describe('instasmile split Stripe payment step', () => {
         const copy = Object.values(SPLIT_COPY).join(' ');
 
         expect(copy).not.toMatch(/[\u2013\u2014]/);
-        expect(copy).not.toMatch(/klarna|clearpay|paypal|afterpay/i);
+        expect(copy).not.toMatch(/paypal|afterpay|affirm|amazon|revolut/i);
         expect(copy).not.toMatch(/Instasmile/);
     });
 });
