@@ -1,12 +1,14 @@
 import { type FormField, type LanguageService } from '@bigcommerce/checkout-sdk';
 import { memoize } from 'lodash';
-import { type ObjectSchema } from 'yup';
+import { type ObjectSchema, string, type StringSchema } from 'yup';
 
 import {
     type FormFieldValues,
     getFormFieldsValidationSchema,
     type TranslateValidationErrorFunction,
 } from '../formFields';
+
+import { isUkCountry, isValidUkPostcode, UK_POSTCODE_INVALID_MESSAGE } from './ukPostcode';
 
 export interface AddressFormFieldsValidationSchemaOptions {
     formFields: FormField[];
@@ -105,9 +107,25 @@ export default memoize(function getAddressFormFieldsValidationSchema({
     validateMaxLength,
     countryCode,
 }: AddressFormFieldsValidationSchemaOptions): ObjectSchema<FormFieldValues> {
-    return getFormFieldsValidationSchema({
+    const schema = getFormFieldsValidationSchema({
         formFields,
         translate: getTranslateAddressError(formFields, language, countryCode),
         validateMaxLength,
+    });
+
+    // UK only: basic postcode format check (space optional, any case; the form tidies it on blur).
+    if (
+        !isUkCountry(countryCode?.toString()) ||
+        !formFields.some(({ name }) => name === 'postalCode')
+    ) {
+        return schema;
+    }
+
+    const postalCodeSchema = (schema.fields.postalCode as StringSchema | undefined) ?? string();
+
+    return schema.shape({
+        postalCode: postalCodeSchema.test('uk-postcode', UK_POSTCODE_INVALID_MESSAGE, (value) =>
+            isValidUkPostcode(value),
+        ),
     });
 });

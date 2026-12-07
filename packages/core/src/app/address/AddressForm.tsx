@@ -37,6 +37,7 @@ import {
 } from './getAddressFormFieldInputId';
 import { GoogleAutocompleteFormField, mapToAddress } from './googleAutocomplete';
 import { moveCountryFieldToTop } from './moveCountryFieldToTop';
+import { formatUkPostcode, isUkCountry } from './ukPostcode';
 import './AddressForm.scss';
 
 const AddressForm: React.FC<AddressFormProps> = ({
@@ -118,6 +119,30 @@ const AddressForm: React.FC<AddressFormProps> = ({
         [syncNonFormikValue],
     );
 
+    // UK only: tidy the postcode when the shopper leaves the field (wa32px -> WA3 2PX).
+    const handleContainerBlur = useCallback(
+        (event: React.FocusEvent<HTMLDivElement>) => {
+            const target = event.target as HTMLInputElement | null;
+
+            if (
+                !isUkCountry(countryCode) ||
+                !target ||
+                target.tagName !== 'INPUT' ||
+                !/(^|\.)postalCode$/.test(target.name || '')
+            ) {
+                return;
+            }
+
+            const formatted = formatUkPostcode(target.value);
+
+            if (formatted && formatted !== target.value) {
+                setFieldValue('postalCode', formatted);
+                onChange('postalCode', formatted);
+            }
+        },
+        [countryCode, setFieldValue, onChange],
+    );
+
     const handleAutocompleteChange = useCallback(
         (value: string, isOpen: boolean) => {
             if (!isOpen) {
@@ -168,7 +193,7 @@ const AddressForm: React.FC<AddressFormProps> = ({
     return (
         <>
             <Fieldset>
-                <div className="checkout-address" ref={containerRef}>
+                <div className="checkout-address" onBlur={handleContainerBlur} ref={containerRef}>
                     {sortedFormFields.map((field) => {
                         if (field.hidden) return null;
 

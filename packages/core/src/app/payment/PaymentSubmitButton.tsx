@@ -1,8 +1,9 @@
 import classNames from 'classnames';
-import React, { type FunctionComponent, memo } from 'react';
+import React, { type FunctionComponent, memo, useEffect, useState } from 'react';
 
 import { useThemeContext } from '@bigcommerce/checkout/contexts';
 import { TranslatedString } from '@bigcommerce/checkout/locale';
+import { getSplitSubmitLabel, subscribeSplitSubmitLabel } from '@bigcommerce/checkout/stripe-utils';
 import { Button, ButtonSize, ButtonVariant, IconBolt } from '@bigcommerce/checkout/ui';
 
 import { withCheckout } from '../checkout';
@@ -34,12 +35,24 @@ const PaymentSubmitButtonText: FunctionComponent<PaymentSubmitButtonTextProps> =
         isPaymentDataRequired,
     }) => {
         const { enhancedThemeV1 } = useThemeContext();
+        const [splitLabel, setSplitLabel] = useState(getSplitSubmitLabel());
+
+        useEffect(() => {
+            setSplitLabel(getSplitSubmitLabel());
+
+            return subscribeSplitSubmitLabel(() => setSplitLabel(getSplitSubmitLabel()));
+        }, []);
+
         const placeOrderActionId = enhancedThemeV1
             ? 'payment.place_order_action_v2'
             : 'payment.place_order_action';
 
         if (!isPaymentDataRequired) {
             return <TranslatedString id={placeOrderActionId} />;
+        }
+
+        if (splitLabel && methodGateway === 'stripeocs') {
+            return <>{`Continue to ${splitLabel}`}</>;
         }
 
         if (methodName && initialisationStrategyType === 'none') {

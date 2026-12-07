@@ -52,5 +52,6 @@ export const getBillingFormValidationSchema = (
               getAddressFormFieldsValidationSchema({
                   language,
                   formFields: getFields(values && values.countryCode),
+                  countryCode: values && values.countryCode,
               }),
           );

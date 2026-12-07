@@ -37,3 +37,51 @@ describe('getAddressFormFieldsValidationSchema', () => {
         expect(errors).toBe('Country is required');
     });
 });
+
+describe('getAddressFormFieldsValidationSchema() UK postcode', () => {
+    const ukFields = [
+        {
+            custom: false,
+            default: '',
+            id: 'field_13',
+            label: 'Postcode',
+            name: 'postalCode',
+            required: true,
+        },
+        {
+            custom: false,
+            default: '',
+            id: 'field_11',
+            label: 'Country',
+            name: 'countryCode',
+            required: true,
+        },
+    ] as FormField[];
+
+    const schemaFor = (countryCode: string) =>
+        getAddressFormFieldsValidationSchema({ formFields: ukFields, countryCode });
+
+    it('accepts a UK postcode without a space for GB', async () => {
+        await expect(
+            schemaFor('GB').isValid({ postalCode: 'wa32px', countryCode: 'GB' }),
+        ).resolves.toBe(true);
+    });
+
+    it('rejects a malformed postcode for GB', async () => {
+        await expect(
+            schemaFor('GB').isValid({ postalCode: '90210', countryCode: 'GB' }),
+        ).resolves.toBe(false);
+    });
+
+    it('still requires the postcode for GB', async () => {
+        await expect(schemaFor('GB').isValid({ postalCode: '', countryCode: 'GB' })).resolves.toBe(
+            false,
+        );
+    });
+
+    it('does not apply the UK rule to other countries', async () => {
+        await expect(
+            schemaFor('US').isValid({ postalCode: '90210', countryCode: 'US' }),
+        ).resolves.toBe(true);
+    });
+});

@@ -28,11 +28,14 @@ import {
     type PaymentMethodResolveId,
     toResolvableComponent,
 } from '@bigcommerce/checkout/payment-integration-api';
+import { getCheckoutCurrencyCode, shouldUseSplitPayment } from '@bigcommerce/checkout/stripe-utils';
 import { AccordionContext, ChecklistSkeleton } from '@bigcommerce/checkout/ui';
+
+import { StripeOCSSplitPaymentMethod } from '../stripe-ocs-split/StripeOCSSplitPaymentMethod';
 
 import { CheckoutTheme, getAppearanceForOCSElement, getFonts } from './getStripeOCSStyles';
 
-const StripeOCSPaymentMethod: FunctionComponent<PaymentMethodProps> = ({
+const StripeOCSPaymentMethodDefault: FunctionComponent<PaymentMethodProps> = ({
     paymentForm,
     checkoutState,
     checkoutService,
@@ -279,6 +282,24 @@ const StripeOCSPaymentMethod: FunctionComponent<PaymentMethodProps> = ({
             />
             {renderCheckoutElementsForStripeOCSStyling()}
         </>
+    );
+};
+
+/**
+ * instasmile: UK (GBP) checkouts get the split "Pay in full" / "Spread the cost" layout.
+ * Every other currency keeps the standard Stripe Optimized Checkout element, unchanged.
+ */
+const StripeOCSPaymentMethod: FunctionComponent<PaymentMethodProps> = (props) => {
+    const { checkoutState, method } = props;
+    const currencyCode = getCheckoutCurrencyCode(
+        checkoutState.data.getCheckout(),
+        checkoutState.data.getConfig(),
+    );
+
+    return shouldUseSplitPayment(method, currencyCode) ? (
+        <StripeOCSSplitPaymentMethod {...props} />
+    ) : (
+        <StripeOCSPaymentMethodDefault {...props} />
     );
 };
 
