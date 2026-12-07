@@ -141,18 +141,24 @@ describe('instasmile split Stripe payment step', () => {
         withCurrency('GBP');
         jest.spyOn(checkoutState.data, 'getPaymentMethods').mockReturnValue([method]);
 
-        const { container } = render(<Test {...props} />);
+        render(<Test {...props} />);
 
-        ['card', 'apple_pay', 'google_pay', 'paypal', 'klarna', 'paypal_pay_in_3', 'afterpay_clearpay'].forEach(
-            (row) => {
-                expect(container.querySelector(`[data-sq-row="${row}"]`)).not.toBeNull();
-            },
-        );
+        [
+            /^Card/,
+            /^Apple Pay/,
+            /^Google Pay/,
+            /^PayPal/,
+            /^Pay in 3 or in 30 days/,
+            /^Pay in 3 Not/,
+            /^Pay in 4/,
+        ].forEach((name) => {
+            expect(screen.getByRole('radio', { name })).toBeInTheDocument();
+        });
         expect(screen.getByText(SPLIT_COPY.applePayUnsupported)).toBeInTheDocument();
         expect(screen.getByText(SPLIT_COPY.googlePayUnsupported)).toBeInTheDocument();
         expect(screen.getAllByText(SPLIT_COPY.testSiteOnly)).toHaveLength(2);
         expect(screen.getByAltText('American Express')).toBeInTheDocument();
-        expect(container.querySelector('[data-sq-row="paypal"] input')).toBeDisabled();
+        expect(screen.getByRole('radio', { name: /^PayPal/ })).toBeDisabled();
     });
 
     it('enables the PayPal rows when BigCommerce exposes PayPal and Pay Later', () => {
@@ -163,11 +169,13 @@ describe('instasmile split Stripe payment step', () => {
             { ...getPaymentMethod(), id: 'paypalcommercecredit', gateway: undefined },
         ]);
 
-        const { container } = render(<Test {...props} />);
+        render(<Test {...props} />);
 
         expect(screen.queryByText(SPLIT_COPY.testSiteOnly)).not.toBeInTheDocument();
-        expect(container.querySelector('[data-sq-row="paypal"] input')).toBeEnabled();
-        expect(container.querySelector('[data-sq-row="paypal_pay_in_3"] input')).toBeEnabled();
+        expect(screen.getByRole('radio', { name: /^PayPal/ })).toBeEnabled();
+        expect(
+            screen.getByRole('radio', { name: /^Pay in 3 Use|^Pay in 3$|^Pay in 3 PayPal/ }),
+        ).toBeEnabled();
     });
 
     it.each(['USD', 'AUD'])('keeps the standard Stripe element for %s', (code) => {

@@ -322,7 +322,7 @@ describe('StripeOCSSplitPaymentStrategy', () => {
                 brand: 'discover',
             });
 
-            await expect(strategy.execute({})).rejects.toThrow('Visa or Mastercard');
+            await expect(strategy.execute({})).rejects.toThrow('American Express');
             expect(service.submitOrder).not.toHaveBeenCalled();
         });
 

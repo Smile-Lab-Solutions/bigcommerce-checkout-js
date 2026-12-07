@@ -40,7 +40,8 @@ import {
 
 const STRIPE_JS_CLOVER_URL = 'https://js.stripe.com/clover/stripe.js';
 const PI_SUCCEEDED = 'succeeded';
-const CARD_ERROR_BRAND = 'We do not accept this type of card. Please use Visa or Mastercard.';
+const CARD_ERROR_BRAND =
+    'We do not accept this type of card. Please use Visa, Mastercard or American Express.';
 const CARD_ERROR_INCOMPLETE = 'Please enter your full card details.';
 const WALLET_SUBMIT_GUARD_MS = 4000;
 const CARD_STYLE = {
