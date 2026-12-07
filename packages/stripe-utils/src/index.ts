@@ -25,3 +25,11 @@ export {
     STRIPE_OCS_METHOD_ID,
     toMinorUnits,
 } from './stripeOCSSplitConfig';
+export {
+    getSplitPayPalContainerId,
+    getSplitSubmitLabel,
+    isSplitPayPalMethod,
+    setSplitSubmitLabel,
+    SPLIT_PAYPAL_METHOD_IDS,
+    subscribeSplitSubmitLabel,
+} from './stripeOCSSplitPayPal';

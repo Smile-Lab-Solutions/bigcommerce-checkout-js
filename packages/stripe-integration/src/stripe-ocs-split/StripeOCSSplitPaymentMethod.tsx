@@ -19,7 +19,9 @@ import {
 } from '@bigcommerce/checkout/instrument-utils';
 import { type PaymentMethodProps } from '@bigcommerce/checkout/payment-integration-api';
 import {
-    getRowGroup,
+    getSplitPayPalContainerId,
+    setSplitSubmitLabel,
+    SPLIT_PAYPAL_METHOD_IDS,
     SplitGroup,
     SplitRow,
     SPREAD_INSTALMENTS,
@@ -33,7 +35,14 @@ import {
     getFonts,
 } from '../stripe-ocs/getStripeOCSStyles';
 
-import { LOGO_APPLE_PAY, LOGO_GOOGLE_PAY, LOGO_MASTERCARD, LOGO_VISA } from './splitLogos';
+import {
+    LOGO_AMEX,
+    LOGO_APPLE_PAY,
+    LOGO_GOOGLE_PAY,
+    LOGO_MASTERCARD,
+    LOGO_PAYPAL,
+    LOGO_VISA,
+} from './splitLogos';
 import { createStripeOCSSplitPaymentStrategy } from './StripeOCSSplitPaymentStrategy';
 import { type WithStripeOCSSplitInitializeOptions } from './stripeSplitTypes';
 
@@ -52,8 +61,16 @@ export const SPLIT_COPY = {
     cardCvcLabel: 'Security code',
     applePayLabel: 'Apple Pay',
     applePayHint: 'Tap the Apple Pay button to confirm with Face ID or Touch ID.',
+    applePayUnsupported: 'Open on an iPhone or Safari to use Apple Pay.',
     googlePayLabel: 'Google Pay',
     googlePayHint: 'Tap the Google Pay button to confirm.',
+    googlePayUnsupported: 'Available in Chrome or on Android.',
+    paypalLabel: 'PayPal',
+    paypalHint: 'Use the PayPal button to log in and pay. You will be brought back here.',
+    paypalPayInThreeTitle: 'Pay in 3',
+    paypalPayInThreeHint:
+        'Use the PayPal button to continue. PayPal shows the full terms before you agree.',
+    testSiteOnly: 'Not available on the test site.',
     klarnaTitle: 'Pay in 3 or in 30 days',
     klarnaHint:
         'You will continue to Klarna to apply. Klarna shows the full terms before you agree.',
@@ -63,8 +80,17 @@ export const SPLIT_COPY = {
 };
 
 const DEFAULT_ROW = SplitRow.Card;
-const ROW_ORDER_FULL = [SplitRow.Card, SplitRow.ApplePay, SplitRow.GooglePay];
-const ROW_ORDER_SPREAD = [SplitRow.Klarna, SplitRow.Clearpay];
+const PAYPAL_ROW = 'paypal';
+const PAYPAL_PAY_IN_3_ROW = 'paypal_pay_in_3';
+
+type UiRow = SplitRow | typeof PAYPAL_ROW | typeof PAYPAL_PAY_IN_3_ROW;
+
+const ROW_ORDER_FULL: UiRow[] = [SplitRow.Card, SplitRow.ApplePay, SplitRow.GooglePay, PAYPAL_ROW];
+const ROW_ORDER_SPREAD: UiRow[] = [SplitRow.Klarna, PAYPAL_PAY_IN_3_ROW, SplitRow.Clearpay];
+
+function isTestSite(): boolean {
+    return /sandbox|localhost/i.test(window.location.hostname);
+}
 
 function formatPounds(minorUnits: number): string {
     return `£${(minorUnits / 100).toFixed(2)}`;
@@ -109,6 +135,13 @@ export const StripeOCSSplitPaymentMethod: FunctionComponent<PaymentMethodProps> 
     const outstanding = checkout ? checkout.outstandingBalance : 0;
     const amountInMinorUnits = toMinorUnits(outstanding || 0, cart?.currency.decimalPlaces ?? 2);
     const isMethodActive = selectedItemId === methodSelector;
+    const availableMethods = checkoutState.data.getPaymentMethods() || [];
+    const hasPayPal = availableMethods.some((item) => item.id === SPLIT_PAYPAL_METHOD_IDS.paypal);
+    const hasPayLater = availableMethods.some(
+        (item) => item.id === SPLIT_PAYPAL_METHOD_IDS.payLater,
+    );
+    const isPayPalSelected = selectedItemId === SPLIT_PAYPAL_METHOD_IDS.paypal;
+    const isPayLaterSelected = selectedItemId === SPLIT_PAYPAL_METHOD_IDS.payLater;
 
     const paymentFormRef = useRef(paymentForm);
 
@@ -127,6 +160,18 @@ export const StripeOCSSplitPaymentMethod: FunctionComponent<PaymentMethodProps> 
             selectRowRef.current?.(selectedRow);
         }
     }, [isReady, isMethodActive, selectedRow]);
+
+    // INFO: BigCommerce's place order button reads "Continue to Klarna" or "Continue to Clearpay" for those rows.
+    useEffect(() => {
+        const labels: Partial<Record<SplitRow, string>> = {
+            [SplitRow.Klarna]: 'Klarna',
+            [SplitRow.Clearpay]: 'Clearpay',
+        };
+
+        setSplitSubmitLabel(isMethodActive ? labels[selectedRow] : undefined);
+
+        return () => setSplitSubmitLabel(undefined);
+    }, [isMethodActive, selectedRow]);
 
     useEffect(() => {
         updateAmount.current?.(amountInMinorUnits);
@@ -234,36 +279,81 @@ export const StripeOCSSplitPaymentMethod: FunctionComponent<PaymentMethodProps> 
         return null;
     }
 
-    const isRowVisible = (row: SplitRow) => {
-        if (unavailable.includes(row)) {
-            return false;
-        }
+    interface RowState {
+        visible: boolean;
+        disabled: boolean;
+        note?: string;
+    }
 
+    const getRowState = (row: UiRow): RowState => {
         if (row === SplitRow.ApplePay) {
-            return wallets.apple_pay;
+            return wallets.apple_pay
+                ? { visible: true, disabled: false }
+                : { visible: true, disabled: true, note: SPLIT_COPY.applePayUnsupported };
         }
 
         if (row === SplitRow.GooglePay) {
-            return wallets.google_pay;
+            return wallets.google_pay
+                ? { visible: true, disabled: false }
+                : { visible: true, disabled: true, note: SPLIT_COPY.googlePayUnsupported };
         }
 
-        return true;
+        if (row === PAYPAL_ROW || row === PAYPAL_PAY_IN_3_ROW) {
+            const present = row === PAYPAL_ROW ? hasPayPal : hasPayLater;
+
+            if (present) {
+                return { visible: true, disabled: false };
+            }
+
+            // INFO: on the live store a missing PayPal method hides the row. The test site shows it greyed so the design can be reviewed.
+            return isTestSite()
+                ? { visible: true, disabled: true, note: SPLIT_COPY.testSiteOnly }
+                : { visible: false, disabled: true };
+        }
+
+        return { visible: !unavailable.includes(row), disabled: false };
+    };
+
+    const isRowOn = (row: UiRow) => {
+        if (row === PAYPAL_ROW) {
+            return isPayPalSelected;
+        }
+
+        if (row === PAYPAL_PAY_IN_3_ROW) {
+            return isPayLaterSelected;
+        }
+
+        return !isPayPalSelected && !isPayLaterSelected && selectedRow === row;
+    };
+
+    const handlePick = (row: UiRow) => {
+        if (row === PAYPAL_ROW) {
+            onToggle(SPLIT_PAYPAL_METHOD_IDS.paypal);
+        } else if (row === PAYPAL_PAY_IN_3_ROW) {
+            onToggle(SPLIT_PAYPAL_METHOD_IDS.payLater);
+        } else {
+            setSelectedRow(row);
+
+            if (!isMethodActive) {
+                onToggle(methodSelector);
+            }
+        }
     };
 
     const renderRow = (
-        row: SplitRow,
+        row: UiRow,
         title: string,
         mark: ReactNode,
         body: ReactNode,
         hint?: string,
     ) => {
-        const isOn = selectedRow === row;
+        const state = getRowState(row);
+        const isOn = !state.disabled && isRowOn(row);
         const inputId = idFor(`radio-${row}`);
 
         return (
             <div
-                className={`sq-row${isOn ? ' is-on' : ''}`}
-                data-sq-group={getRowGroup(row)}
+                className={`sq-row${isOn ? ' is-on' : ''}${state.disabled ? ' is-disabled' : ''}`}
                 data-sq-row={row}
                 key={row}
             >
@@ -271,15 +361,16 @@ export const StripeOCSSplitPaymentMethod: FunctionComponent<PaymentMethodProps> 
                     <input
                         checked={isOn}
                         className="sq-row__radio"
+                        disabled={state.disabled}
                         id={inputId}
                         name={idFor('choice')}
-                        onChange={() => setSelectedRow(row)}
+                        onChange={() => handlePick(row)}
                         type="radio"
                         value={row}
                     />
                     <span className="sq-row__name">
                         {title}
-                        {hint ? <small>{hint}</small> : null}
+                        {state.note || hint ? <small>{state.note || hint}</small> : null}
                     </span>
                     <span className="sq-row__mark">{mark}</span>
                 </label>
@@ -332,6 +423,83 @@ export const StripeOCSSplitPaymentMethod: FunctionComponent<PaymentMethodProps> 
         </div>
     );
 
+    const paypalBody = (methodId: string, hint: string) => (
+        <div className="sq-paypal">
+            <p className="sq-hint">{hint}</p>
+            <div className="sq-paypal__button" id={getSplitPayPalContainerId(methodId)} />
+        </div>
+    );
+
+    const renderFullRow = (row: UiRow) => {
+        switch (row) {
+            case SplitRow.Card:
+                return renderRow(
+                    row,
+                    SPLIT_COPY.cardLabel,
+                    <>
+                        <img alt="Visa" height="22" src={LOGO_VISA} />
+                        <img alt="Mastercard" height="22" src={LOGO_MASTERCARD} />
+                        <img alt="American Express" height="22" src={LOGO_AMEX} />
+                    </>,
+                    cardBody,
+                );
+
+            case SplitRow.ApplePay:
+                return renderRow(
+                    row,
+                    SPLIT_COPY.applePayLabel,
+                    <img alt="" height="22" src={LOGO_APPLE_PAY} />,
+                    walletBody(row, SPLIT_COPY.applePayHint),
+                );
+
+            case SplitRow.GooglePay:
+                return renderRow(
+                    row,
+                    SPLIT_COPY.googlePayLabel,
+                    <img alt="" height="20" src={LOGO_GOOGLE_PAY} />,
+                    walletBody(row, SPLIT_COPY.googlePayHint),
+                );
+
+            default:
+                return renderRow(
+                    row,
+                    SPLIT_COPY.paypalLabel,
+                    <img alt="" height="20" src={LOGO_PAYPAL} />,
+                    paypalBody(SPLIT_PAYPAL_METHOD_IDS.paypal, SPLIT_COPY.paypalHint),
+                );
+        }
+    };
+
+    const renderSpreadRow = (row: UiRow) => {
+        switch (row) {
+            case SplitRow.Klarna:
+                return renderRow(
+                    row,
+                    SPLIT_COPY.klarnaTitle,
+                    <span className="sq-pill sq-pill--klarna">Klarna</span>,
+                    spreadBody(row, SPLIT_COPY.klarnaHint),
+                    instalment(row),
+                );
+
+            case SplitRow.Clearpay:
+                return renderRow(
+                    row,
+                    SPLIT_COPY.clearpayTitle,
+                    <span className="sq-pill sq-pill--clearpay">Clearpay</span>,
+                    spreadBody(row, SPLIT_COPY.clearpayHint),
+                    instalment(row),
+                );
+
+            default:
+                return renderRow(
+                    row,
+                    SPLIT_COPY.paypalPayInThreeTitle,
+                    <img alt="PayPal" height="20" src={LOGO_PAYPAL} />,
+                    paypalBody(SPLIT_PAYPAL_METHOD_IDS.payLater, SPLIT_COPY.paypalPayInThreeHint),
+                );
+        }
+    };
+
     const renderSections = () => (
         <div className="sq-split" data-sq-split="1" data-test="stripe-ocs-split">
             <section
@@ -344,35 +512,7 @@ export const StripeOCSSplitPaymentMethod: FunctionComponent<PaymentMethodProps> 
                 </h3>
                 <p className="sq-split-intro">{SPLIT_COPY.payInFullIntro}</p>
                 <div aria-labelledby={idFor('full-heading')} className="sq-rows" role="radiogroup">
-                    {ROW_ORDER_FULL.filter(isRowVisible).map((row) => {
-                        if (row === SplitRow.Card) {
-                            return renderRow(
-                                row,
-                                SPLIT_COPY.cardLabel,
-                                <>
-                                    <img alt="Visa" height="22" src={LOGO_VISA} />
-                                    <img alt="Mastercard" height="22" src={LOGO_MASTERCARD} />
-                                </>,
-                                cardBody,
-                            );
-                        }
-
-                        if (row === SplitRow.ApplePay) {
-                            return renderRow(
-                                row,
-                                SPLIT_COPY.applePayLabel,
-                                <img alt="" height="22" src={LOGO_APPLE_PAY} />,
-                                walletBody(row, SPLIT_COPY.applePayHint),
-                            );
-                        }
-
-                        return renderRow(
-                            row,
-                            SPLIT_COPY.googlePayLabel,
-                            <img alt="" height="20" src={LOGO_GOOGLE_PAY} />,
-                            walletBody(row, SPLIT_COPY.googlePayHint),
-                        );
-                    })}
+                    {ROW_ORDER_FULL.filter((row) => getRowState(row).visible).map(renderFullRow)}
                 </div>
                 <p className="sq-split-note">{SPLIT_COPY.payInFullNote}</p>
             </section>
@@ -380,7 +520,7 @@ export const StripeOCSSplitPaymentMethod: FunctionComponent<PaymentMethodProps> 
                 aria-labelledby={idFor('spread-heading')}
                 className="sq-split-section sq-split-section--spread"
                 data-sq-split-group={SplitGroup.SpreadTheCost}
-                hidden={!ROW_ORDER_SPREAD.some(isRowVisible)}
+                hidden={!ROW_ORDER_SPREAD.some((row) => getRowState(row).visible)}
             >
                 <h3 className="sq-split-heading" id={idFor('spread-heading')}>
                     {SPLIT_COPY.spreadHeading}
@@ -391,22 +531,8 @@ export const StripeOCSSplitPaymentMethod: FunctionComponent<PaymentMethodProps> 
                     className="sq-rows"
                     role="radiogroup"
                 >
-                    {ROW_ORDER_SPREAD.filter(isRowVisible).map((row) =>
-                        row === SplitRow.Klarna
-                            ? renderRow(
-                                  row,
-                                  SPLIT_COPY.klarnaTitle,
-                                  <span className="sq-pill sq-pill--klarna">Klarna</span>,
-                                  spreadBody(row, SPLIT_COPY.klarnaHint),
-                                  instalment(row),
-                              )
-                            : renderRow(
-                                  row,
-                                  SPLIT_COPY.clearpayTitle,
-                                  <span className="sq-pill sq-pill--clearpay">Clearpay</span>,
-                                  spreadBody(row, SPLIT_COPY.clearpayHint),
-                                  instalment(row),
-                              ),
+                    {ROW_ORDER_SPREAD.filter((row) => getRowState(row).visible).map(
+                        renderSpreadRow,
                     )}
                 </div>
                 <p className="sq-split-status">{SPLIT_COPY.spreadStatus}</p>
@@ -467,6 +593,9 @@ export const StripeOCSSplitPaymentMethod: FunctionComponent<PaymentMethodProps> 
                     .sq-row { border-top: 1px solid #E5E7EB; }
                     .sq-row:first-child { border-top: 0; }
                     .sq-row.is-on { background: #F4F9FB; }
+                    .sq-row.is-disabled { opacity: .6; }
+                    .sq-row.is-disabled .sq-row__label { cursor: not-allowed; }
+                    .sq-row.is-disabled .sq-row__mark img { filter: grayscale(1); }
                     .sq-row__label { display: flex; align-items: center; gap: 12px; padding: 14px; min-height: 56px; margin: 0; cursor: pointer; }
                     .sq-row__radio { width: 20px; height: 20px; margin: 0; flex: none; accent-color: #14181E; }
                     .sq-row__name { flex: 1; min-width: 0; font-weight: 600; font-size: 15px; line-height: 1.3; }
@@ -481,6 +610,7 @@ export const StripeOCSSplitPaymentMethod: FunctionComponent<PaymentMethodProps> 
                     .sq-input.is-invalid { border-color: #B42318; }
                     .sq-two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
                     .sq-card__error { margin: 0; font-size: 13px; color: #B42318; }
+                    .sq-paypal__button { min-height: 8px; }
                     .sq-hint { margin: 0 0 8px; font-size: 14px; color: #3D4350; }
                     .sq-wallet__button { min-height: 48px; margin: 0 0 8px; }
                     .sq-spread__element { position: absolute; left: -9999px; width: 320px; height: 1px; overflow: hidden; }

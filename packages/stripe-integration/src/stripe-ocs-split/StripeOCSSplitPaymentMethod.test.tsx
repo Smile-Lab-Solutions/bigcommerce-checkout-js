@@ -137,6 +137,39 @@ describe('instasmile split Stripe payment step', () => {
         );
     });
 
+    it('always shows every row, greyed with a hint when a wallet or PayPal is unavailable', () => {
+        withCurrency('GBP');
+        jest.spyOn(checkoutState.data, 'getPaymentMethods').mockReturnValue([method]);
+
+        const { container } = render(<Test {...props} />);
+
+        ['card', 'apple_pay', 'google_pay', 'paypal', 'klarna', 'paypal_pay_in_3', 'afterpay_clearpay'].forEach(
+            (row) => {
+                expect(container.querySelector(`[data-sq-row="${row}"]`)).not.toBeNull();
+            },
+        );
+        expect(screen.getByText(SPLIT_COPY.applePayUnsupported)).toBeInTheDocument();
+        expect(screen.getByText(SPLIT_COPY.googlePayUnsupported)).toBeInTheDocument();
+        expect(screen.getAllByText(SPLIT_COPY.testSiteOnly)).toHaveLength(2);
+        expect(screen.getByAltText('American Express')).toBeInTheDocument();
+        expect(container.querySelector('[data-sq-row="paypal"] input')).toBeDisabled();
+    });
+
+    it('enables the PayPal rows when BigCommerce exposes PayPal and Pay Later', () => {
+        withCurrency('GBP');
+        jest.spyOn(checkoutState.data, 'getPaymentMethods').mockReturnValue([
+            method,
+            { ...getPaymentMethod(), id: 'paypalcommerce', gateway: undefined },
+            { ...getPaymentMethod(), id: 'paypalcommercecredit', gateway: undefined },
+        ]);
+
+        const { container } = render(<Test {...props} />);
+
+        expect(screen.queryByText(SPLIT_COPY.testSiteOnly)).not.toBeInTheDocument();
+        expect(container.querySelector('[data-sq-row="paypal"] input')).toBeEnabled();
+        expect(container.querySelector('[data-sq-row="paypal_pay_in_3"] input')).toBeEnabled();
+    });
+
     it.each(['USD', 'AUD'])('keeps the standard Stripe element for %s', (code) => {
         withCurrency(code);
 
@@ -157,7 +190,10 @@ describe('instasmile split Stripe payment step', () => {
         const copy = Object.values(SPLIT_COPY).join(' ');
 
         expect(copy).not.toMatch(/[\u2013\u2014]/);
-        expect(copy).not.toMatch(/paypal|afterpay|affirm|amazon|revolut/i);
+        expect(copy).not.toMatch(/afterpay|affirm|amazon|revolut/i);
+        expect(`${SPLIT_COPY.paypalHint} ${SPLIT_COPY.paypalPayInThreeHint}`).not.toMatch(
+            /interest|apr|credit|loan/i,
+        );
         expect(copy).not.toMatch(/Instasmile/);
     });
 });

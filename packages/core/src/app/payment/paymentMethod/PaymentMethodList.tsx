@@ -1,8 +1,23 @@
 import { type PaymentMethod } from '@bigcommerce/checkout-sdk';
 import { find, noop } from 'lodash';
-import React, { type FunctionComponent, memo, useCallback, useMemo } from 'react';
+import React, {
+    type FunctionComponent,
+    memo,
+    useCallback,
+    useEffect,
+    useMemo,
+    useState,
+} from 'react';
+import { createPortal } from 'react-dom';
 
 import { useCheckout, useLocale, useThemeContext } from '@bigcommerce/checkout/contexts';
+import {
+    getCheckoutCurrencyCode,
+    getSplitPayPalContainerId,
+    isSplitPayPalMethod,
+    isStripeOCSMethod,
+    shouldUseSplitPayment,
+} from '@bigcommerce/checkout/stripe-utils';
 import {
     Checklist,
     ChecklistItem,
@@ -63,7 +78,15 @@ const PaymentMethodList: FunctionComponent<
 }) => {
     const { language } = useLocale();
     const { selectedState: config } = useCheckout(({ data }) => data.getConfig());
+    const { selectedState: checkout } = useCheckout(({ data }) => data.getCheckout());
     const { enhancedThemeV1 } = useThemeContext();
+
+    // INFO: instasmile UK split layout. PayPal rows are drawn inside the Stripe section, so BigCommerce's own PayPal items step aside.
+    const isSplitPayPal = useMemo(() => {
+        const ocs = methods.find((method) => isStripeOCSMethod(method));
+
+        return !!ocs && shouldUseSplitPayment(ocs, getCheckoutCurrencyCode(checkout, config));
+    }, [methods, checkout, config]);
 
     const chequeMethod = find(methods, { id: 'cheque' });
     const chequeDisabledReason = usePoMethodDisabledReason(chequeMethod);
@@ -84,7 +107,8 @@ const PaymentMethodList: FunctionComponent<
                 cdnBasePath,
                 checkoutSettings,
                 storeCountryCode,
-                storeCurrency)(paymentMethod);
+                storeCurrency,
+            )(paymentMethod);
 
             return titleText || methodName;
         }
@@ -114,6 +138,7 @@ const PaymentMethodList: FunctionComponent<
                         isEmbedded={isEmbedded}
                         isInitializingPayment={isInitializingPayment}
                         isSelected={value === values.paymentProviderRadio}
+                        isSplitPayPal={isSplitPayPal}
                         isUsingMultiShipping={isUsingMultiShipping}
                         key={value}
                         method={method}
@@ -146,10 +171,53 @@ interface PaymentMethodListItemProps {
     isEmbedded?: boolean;
     isInitializingPayment?: boolean;
     isSelected: boolean;
+    isSplitPayPal?: boolean;
     isUsingMultiShipping?: boolean;
     method: PaymentMethod;
     value: string;
     onUnhandledError?(error: Error): void;
+}
+
+/** Finds the element in our split section that the PayPal button should be drawn into. */
+function useSplitPayPalTarget(elementId?: string): HTMLElement | undefined {
+    const [target, setTarget] = useState<HTMLElement | undefined>();
+
+    useEffect(() => {
+        if (!elementId) {
+            setTarget(undefined);
+
+            return;
+        }
+
+        let attempts = 0;
+        const find = () => {
+            const element = document.getElementById(elementId);
+
+            if (element) {
+                setTarget(element);
+
+                return true;
+            }
+
+            return false;
+        };
+
+        if (find()) {
+            return;
+        }
+
+        const timer = window.setInterval(() => {
+            attempts += 1;
+
+            if (find() || attempts > 50) {
+                window.clearInterval(timer);
+            }
+        }, 200);
+
+        return () => window.clearInterval(timer);
+    }, [elementId]);
+
+    return target;
 }
 
 const PaymentMethodListItem: FunctionComponent<PaymentMethodListItemProps> = ({
@@ -157,12 +225,17 @@ const PaymentMethodListItem: FunctionComponent<PaymentMethodListItemProps> = ({
     isEmbedded,
     isInitializingPayment,
     isSelected,
+    isSplitPayPal,
     isUsingMultiShipping,
     method,
     onUnhandledError,
     value,
 }) => {
     const { enhancedThemeV1 } = useThemeContext();
+    const isSplitManaged = Boolean(isSplitPayPal) && isSplitPayPalMethod(method);
+    const portalTarget = useSplitPayPalTarget(
+        isSplitManaged && isSelected ? getSplitPayPalContainerId(method.id) : undefined,
+    );
     const isCustomChecklistItem = Boolean(method.initializationData?.isCustomChecklistItem);
     const isExpressPaymentMethod = EXPRESS_PAYMENT_METHOD_TYPES.has(method.method);
 
@@ -214,6 +287,23 @@ const PaymentMethodListItem: FunctionComponent<PaymentMethodListItemProps> = ({
         ),
         [disabledReason, method],
     );
+
+    if (isSplitManaged) {
+        // INFO: hidden placeholder. The PayPal button shows inside our own row; if that row is missing, show it here.
+        return (
+            <li
+                className="form-checklist-item optimizedCheckout-form-checklist-item custom-checklist-item"
+                hidden={!isSelected || !!portalTarget}
+                id={`radio-${value}`}
+            >
+                {isSelected && portalTarget
+                    ? createPortal(renderPaymentMethod, portalTarget)
+                    : isSelected
+                      ? renderPaymentMethod
+                      : null}
+            </li>
+        );
+    }
 
     if (isCustomChecklistItem) {
         return <CustomChecklistItem content={renderPaymentMethod} htmlId={`radio-${value}`} />;

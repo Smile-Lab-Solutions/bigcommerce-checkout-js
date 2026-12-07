@@ -229,7 +229,10 @@ describe('StripeOCSSplitPaymentStrategy', () => {
         await init();
         strategy.selectRow(SplitRow.Card);
 
-        expect(lastCreated('cardNumber')?.options).toMatchObject({ showIcon: false, disableLink: true });
+        expect(lastCreated('cardNumber')?.options).toMatchObject({
+            showIcon: false,
+            disableLink: true,
+        });
         expect(lastCreated('cardNumber')?.element.mount).toHaveBeenCalledWith('#card-number');
         expect(lastCreated('cardExpiry')?.element.mount).toHaveBeenCalledWith('#card-expiry');
         expect(lastCreated('cardCvc')?.element.mount).toHaveBeenCalledWith('#card-cvc');
