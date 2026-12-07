@@ -78,12 +78,34 @@ describe('AddressSelector', () => {
             expect(accessor.getPostCode()).toBe('2007');
         });
 
-        it('does not return a post code for an UK address', () => {
+        it('returns a full UK post code when Google provides one', () => {
             googleAutoCompleteResponseMock = getGoogleAutocompleteUKPlaceMock();
 
             const accessor = AddressSelectorFactory.create(googleAutoCompleteResponseMock);
 
-            expect(accessor.getPostCode()).toBe('');
+            expect(accessor.getPostCode()).toBe('SW1W 9SR');
+        });
+
+        it('does not return a partial UK post code', () => {
+            const mock = getGoogleAutocompleteUKPlaceMock();
+
+            mock.address_components = (mock.address_components || []).map((component) =>
+                component.types.includes('postal_code')
+                    ? { ...component, long_name: 'SW1W', short_name: 'SW1W' }
+                    : component,
+            );
+
+            expect(AddressSelectorFactory.create(mock).getPostCode()).toBe('');
+        });
+
+        it('does not return a UK post code when Google has none', () => {
+            const mock = getGoogleAutocompleteUKPlaceMock();
+
+            mock.address_components = (mock.address_components || []).filter(
+                (component) => !component.types.includes('postal_code'),
+            );
+
+            expect(AddressSelectorFactory.create(mock).getPostCode()).toBe('');
         });
     });
 
